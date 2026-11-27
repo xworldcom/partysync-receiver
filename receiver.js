@@ -1,5 +1,5 @@
 /* PartySync CAF Web Receiver. Clock math matches CastReceiverClock.swift.
- * Version pp8-2026-11-27b: screen styles + party QR (screens.js). */
+ * Version pp8-2026-11-27c: screen styles + party QR (screens.js). */
 (function () {
   const NAMESPACE = "urn:x-cast:com.partysync.sync";
   const DEADBAND = 0.025;
