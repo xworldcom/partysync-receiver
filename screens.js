@@ -5,7 +5,7 @@
  * (cross-origin) or move the audio path the sync loop measures. */
 (function () {
   "use strict";
-  var VERSION = "pp8-2026-11-27";
+  var VERSION = "pp8-2026-11-27b";
   var state = { style: "none", lite: false, qr: null, np: null };
   var root, layers = {}, qrBox, qrImg, qrLabel, raf = 0, lastFrame = 0, weather = null, weatherAt = 0;
 
@@ -174,6 +174,8 @@
     state.qr = msg.qr && typeof msg.qr.image === "string" && msg.qr.image.indexOf("data:image/png;base64,") === 0 ? msg.qr : null;
     state.np = msg.nowPlaying || null;
     render();
+    var video = isVideoPlaying();
+    return { version: VERSION, style: state.style, lite: state.lite, video: video, qr: !!(state.qr && !video) };
   }
 
   build();
