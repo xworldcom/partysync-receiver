@@ -5,7 +5,7 @@
  * (cross-origin) or move the audio path the sync loop measures. */
 (function () {
   "use strict";
-  var VERSION = "pp8-2026-11-27b";
+  var VERSION = "pp8-2026-11-27c";
   var state = { style: "none", lite: false, qr: null, np: null };
   var root, layers = {}, qrBox, qrImg, qrLabel, raf = 0, lastFrame = 0, weather = null, weatherAt = 0;
 
@@ -170,7 +170,8 @@
 
   function update(msg) {
     state.style = ["visualizer", "nowPlaying", "clockWeather", "colorWash"].indexOf(msg.style) >= 0 ? msg.style : "none";
-    state.lite = !!msg.lite || (window.innerWidth <= 1024 && window.innerHeight <= 600);
+    // The Mac decides (Nest Hub by model/name). A size guess flagged 1080p TVs (CAF reports a scaled viewport).
+    state.lite = !!msg.lite;
     state.qr = msg.qr && typeof msg.qr.image === "string" && msg.qr.image.indexOf("data:image/png;base64,") === 0 ? msg.qr : null;
     state.np = msg.nowPlaying || null;
     render();
