@@ -1,12 +1,16 @@
-/* PartySync CAF Web Receiver. Clock math matches CastReceiverClock.swift.
- * Version pp8-2026-11-27c: screen styles + party QR (screens.js). */
+/* PartySync CAF Web Receiver. Clock math matches CastReceiverClock.swift and StreamSampleSync.swift.
+ * Version pp9-2026-11-27a: each report names a specific WAV sample and the world-clock
+ * instant it leaves the speaker (currentTime − outputLatency, stamped with the synced clock).
+ * The Mac hold loop corrects; clock messages with adjust=false do not also seek the player. */
 (function () {
   const NAMESPACE = "urn:x-cast:com.partysync.sync";
+  const VERSION = "pp9-2026-11-27a";
   const DEADBAND = 0.025;
   const SEEK_THRESHOLD = 0.150;
   const MIN_RATE = 0.97;
   const MAX_RATE = 1.03;
   const RATE_PER_SEC = 0.03 / 0.150;
+  const PLAYOUT_MS = 400;
 
   const context = cast.framework.CastReceiverContext.getInstance();
   const playerManager = context.getPlayerManager();
@@ -19,11 +23,14 @@
 
   let acousticOffsetSec = 0;
   let deviceName = "";
-  let ntpOffset = 0;
+  let ntpOffset = null;
   let ntpRtt = null;
   let lastSeq = 0;
   let lastMediaAtT0 = 0;
   let lastT0 = 0;
+  let lastSenderId;
+  let streamId = null;
+  let audioCtx;
 
   function nowUnix() {
     return Date.now() / 1000;
@@ -79,17 +86,43 @@
     return { action: "rate", rate: clamp(1 - delta, MIN_RATE, MAX_RATE), error: err };
   }
 
-  function applyClock(msg, senderId) {
+  function recordStream(msg) {
+    if (msg.streamId != null && isFinite(Number(msg.streamId))) {
+      streamId = Number(msg.streamId);
+    }
+  }
+
+  function sendPong(senderId, t0, t1, t2, extra) {
+    const body = Object.assign({
+      type: "pong",
+      seq: lastSeq,
+      t0: t0,
+      t1: t1,
+      t2: t2,
+      playhead: playheadSec(),
+      deviceName: deviceName,
+    }, extra || {});
+    context.sendCustomMessage(NAMESPACE, senderId, body);
+  }
+
+  function noteClock(msg, senderId) {
     const t1 = nowUnix();
     const t0 = Number(msg.t0);
+    if (!isFinite(t0)) return;
+    lastSeq = Number(msg.seq) || 0;
+    recordStream(msg);
+    if (typeof msg.ntpOffset === "number" && isFinite(msg.ntpOffset)) {
+      ntpOffset = msg.ntpOffset;
+    }
+    const t2 = nowUnix();
+    if (ntpOffset == null) ntpOffset = 0;
+    // First pong lets the Mac measure the offset; later pongs refine it.
+    sendPong(senderId, t0, t1, t2, { ntpReady: ntpOffset != null });
     const mediaTime = Number(msg.mediaTime);
-    const seq = Number(msg.seq) || 0;
-    if (!isFinite(t0) || !isFinite(mediaTime)) return;
-    lastSeq = seq;
+    if (msg.adjust === false || !isFinite(mediaTime)) return;
     lastMediaAtT0 = mediaTime;
     lastT0 = t0;
-    const t2 = nowUnix();
-    const nowMac = t1 - ntpOffset;
+    const nowMac = t1 - (ntpOffset || 0);
     const target = targetMediaSec(mediaTime, t0, nowMac, acousticOffsetSec);
     const head = playheadSec();
     const corr = correction(head, target);
@@ -102,20 +135,11 @@
     } else {
       rate = setRate(1);
     }
-    context.sendCustomMessage(NAMESPACE, senderId, {
-      type: "pong",
-      seq: seq,
-      t0: t0,
-      t1: t1,
-      t2: t2,
-      playhead: playheadSec(),
-      errorMs: corr.error * 1000,
-      rate: rate,
-      deviceName: deviceName,
-    });
+    sendPong(senderId, t0, t1, t2, { errorMs: corr.error * 1000, rate: rate });
   }
 
   function onMessage(event) {
+    if (event && event.senderId) lastSenderId = event.senderId;
     const msg = event.data || {};
     const type = msg.type;
     if (type === "config") {
@@ -123,19 +147,21 @@
         acousticOffsetSec = Math.max(0, msg.acousticOffsetMs) / 1000;
       }
       if (typeof msg.deviceName === "string") deviceName = msg.deviceName;
+      recordStream(msg);
       context.sendCustomMessage(NAMESPACE, event.senderId, {
         type: "hello",
         deviceName: deviceName,
         acousticOffsetMs: acousticOffsetSec * 1000,
+        version: VERSION,
       });
       return;
     }
     if (type === "clock") {
-      applyClock(msg, event.senderId);
+      noteClock(msg, event.senderId);
     }
     if (type === "screen" && window.PartySyncScreens) {
       var shown = window.PartySyncScreens.update(msg);
-      context.sendCustomMessage(NAMESPACE, event.senderId, Object.assign({ type: "screenAck" }, shown));
+      context.sendCustomMessage(NAMESPACE, event.senderId, Object.assign({ type: "screenAck", version: VERSION }, shown));
     }
   }
 
@@ -147,6 +173,69 @@
   });
 
   context.addCustomMessageListener(NAMESPACE, onMessage);
+
+  function audioCaps() {
+    const caps = {
+      hasOutputLatency: false,
+      hasOutputTimestamp: false,
+      outputLatency: null,
+      contextTime: null,
+      performanceTime: null,
+    };
+    try {
+      if (!audioCtx) {
+        const AC = window.AudioContext || window.webkitAudioContext;
+        if (AC) audioCtx = new AC();
+      }
+      if (audioCtx) {
+        if (typeof audioCtx.outputLatency === "number" && isFinite(audioCtx.outputLatency) && audioCtx.outputLatency >= 0) {
+          caps.hasOutputLatency = true;
+          caps.outputLatency = audioCtx.outputLatency;
+        }
+        if (typeof audioCtx.getOutputTimestamp === "function") {
+          caps.hasOutputTimestamp = true;
+          const ts = audioCtx.getOutputTimestamp();
+          if (ts) {
+            if (isFinite(ts.contextTime)) caps.contextTime = ts.contextTime;
+            if (isFinite(ts.performanceTime)) caps.performanceTime = ts.performanceTime;
+          }
+        }
+      }
+    } catch (e) {}
+    return caps;
+  }
+
+  function playoutSnapshot() {
+    const head = playheadSec();
+    const caps = audioCaps();
+    const latency = caps.hasOutputLatency ? caps.outputLatency : 0;
+    const audibleStreamSec = Math.max(0, head - latency);
+    const ntpReady = ntpOffset != null;
+    const snap = {
+      type: "playout",
+      version: VERSION,
+      streamId: streamId,
+      playhead: head,
+      outputLatency: caps.outputLatency,
+      contextTime: caps.contextTime,
+      performanceTime: caps.performanceTime,
+      audibleStreamSec: audibleStreamSec,
+      audibleUnix: ntpReady ? (nowUnix() - ntpOffset) : null,
+      hasOutputLatency: caps.hasOutputLatency,
+      hasOutputTimestamp: caps.hasOutputTimestamp,
+      hasMediaCurrentTime: isFinite(head) && head > 0,
+      ntpReady: ntpReady,
+      deviceName: deviceName,
+    };
+    return snap;
+  }
+
+  setInterval(function () {
+    const senders = (context.getSenders && context.getSenders()) || [];
+    const id = lastSenderId || (senders[0] && (senders[0].id || senders[0].senderId));
+    if (!id) return;
+    try { context.sendCustomMessage(NAMESPACE, id, playoutSnapshot()); } catch (e) {}
+  }, PLAYOUT_MS);
 
   const options = new cast.framework.CastReceiverOptions();
   options.playbackConfig = playbackConfig;
