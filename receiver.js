@@ -1,10 +1,10 @@
 /* PartySync CAF Web Receiver. Clock math matches CastReceiverClock.swift and StreamSampleSync.swift.
- * Version pp9-2026-11-27a: each report names a specific WAV sample and the world-clock
+ * Version pp9-2026-11-27b: each report names a specific WAV sample and the world-clock
  * instant it leaves the speaker (currentTime − outputLatency, stamped with the synced clock).
  * The Mac hold loop corrects; clock messages with adjust=false do not also seek the player. */
 (function () {
   const NAMESPACE = "urn:x-cast:com.partysync.sync";
-  const VERSION = "pp9-2026-11-27a";
+  const VERSION = "pp9-2026-11-27b";
   const DEADBAND = 0.025;
   const SEEK_THRESHOLD = 0.150;
   const MIN_RATE = 0.97;
@@ -115,8 +115,9 @@
       ntpOffset = msg.ntpOffset;
     }
     const t2 = nowUnix();
-    if (ntpOffset == null) ntpOffset = 0;
-    // First pong lets the Mac measure the offset; later pongs refine it.
+    // Leave ntpOffset unset until the Mac echoes a measured offset.
+    // Defaulting to 0 made ntpReady true on the device wall clock.
+    // First pong still lets the Mac measure the offset; later pongs refine it.
     sendPong(senderId, t0, t1, t2, { ntpReady: ntpOffset != null });
     const mediaTime = Number(msg.mediaTime);
     if (msg.adjust === false || !isFinite(mediaTime)) return;
