@@ -1,10 +1,12 @@
 /* PartySync CAF Web Receiver. Clock math matches CastReceiverClock.swift and StreamSampleSync.swift.
  * Version pp9-2026-11-27b: each report names a specific WAV sample and the world-clock
  * instant it leaves the speaker (currentTime − outputLatency, stamped with the synced clock).
- * The Mac hold loop corrects; clock messages with adjust=false do not also seek the player. */
+ * The Mac hold loop corrects; clock messages with adjust=false do not also seek the player.
+ * pp10: the screenAck names this file's version (it used to carry screens.js's) and carries
+ * screens.js's diag; a second ack follows 2.5 s later, after the framework's overlay has settled. */
 (function () {
   const NAMESPACE = "urn:x-cast:com.partysync.sync";
-  const VERSION = "pp9-2026-11-27b";
+  const VERSION = "pp10-2026-11-28a";
   const DEADBAND = 0.025;
   const SEEK_THRESHOLD = 0.150;
   const MIN_RATE = 0.97;
@@ -162,7 +164,14 @@
     }
     if (type === "screen" && window.PartySyncScreens) {
       var shown = window.PartySyncScreens.update(msg);
-      context.sendCustomMessage(NAMESPACE, event.senderId, Object.assign({ type: "screenAck", version: VERSION }, shown));
+      var sender = event.senderId;
+      context.sendCustomMessage(NAMESPACE, sender, Object.assign({ type: "screenAck", version: VERSION }, shown));
+      setTimeout(function () {
+        try {
+          var later = window.PartySyncScreens.update(msg);
+          context.sendCustomMessage(NAMESPACE, sender, Object.assign({ type: "screenAck", version: VERSION, late: true }, later));
+        } catch (e) {}
+      }, 2500);
     }
   }
 

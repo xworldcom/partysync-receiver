@@ -1,11 +1,16 @@
-/* PartySync audio-only screen styles + party QR (PP-8).
+/* PartySync audio-only screen styles + party QR (PP-8, PP-16).
+ * PP-16: on touch displays (Nest Hub) the Cast framework injects a full-screen
+ * <touch-controls> layer (and its default player UI) over the page while a media
+ * session plays, which covers these layers. Home Assistant Cast, Music Assistant
+ * and others hide it the same way. We hide it only while we are drawing, never
+ * touch the media session, and report what is on top (diag) back to the Mac.
  * Shown only while the receiver is NOT playing video. Visuals are tempo-free:
  * the WAV plays from the Mac over plain http without CORS headers, and routing
  * it through Web Audio (createMediaElementSource) would either output silence
  * (cross-origin) or move the audio path the sync loop measures. */
 (function () {
   "use strict";
-  var VERSION = "pp8-2026-11-27c";
+  var VERSION = "pp10-2026-11-28a";
   var state = { style: "none", lite: false, qr: null, np: null };
   var root, layers = {}, qrBox, qrImg, qrLabel, raf = 0, lastFrame = 0, weather = null, weatherAt = 0;
 
@@ -19,8 +24,11 @@
   function css() {
     var s = document.createElement("style");
     s.textContent = [
-      "#ps-root{position:fixed;inset:0;z-index:10;display:none;overflow:hidden;background:#000;color:#fff;font-family:'Google Sans',Roboto,Helvetica,Arial,sans-serif}",
+      "#ps-root{position:fixed;inset:0;z-index:2147483000;display:none;overflow:hidden;background:#000;color:#fff;font-family:'Google Sans',Roboto,Helvetica,Arial,sans-serif}",
       "#ps-root.on{display:block}",
+      "#ps-root,.ps-layer{pointer-events:none}",
+      "body.ps-overlay touch-controls{display:none !important}",
+      "body.ps-cover.ps-touch cast-media-player{display:none !important}",
       ".ps-layer{position:absolute;inset:0;display:none}",
       ".ps-layer.on{display:block}",
       "#ps-viz canvas{width:100%;height:100%;display:block}",
@@ -41,7 +49,7 @@
       "#ps-clock .time{font-size:24vmin;font-weight:300;letter-spacing:-.5vmin}",
       "#ps-clock .date{font-size:5vmin;opacity:.75}",
       "#ps-clock .wx{font-size:6vmin;margin-top:4vmin;opacity:.9}",
-      "#ps-qr{position:fixed;right:4vmin;bottom:4vmin;z-index:11;display:none;background:#fff;border-radius:2vmin;padding:2vmin;text-align:center;color:#111;font:600 2.6vmin 'Google Sans',Roboto,Arial,sans-serif}",
+      "#ps-qr{position:fixed;right:4vmin;bottom:4vmin;z-index:2147483001;pointer-events:none;display:none;background:#fff;border-radius:2vmin;padding:2vmin;text-align:center;color:#111;font:600 2.6vmin 'Google Sans',Roboto,Arial,sans-serif}",
       "#ps-qr.on{display:block}",
       "#ps-qr img{display:block;width:24vmin;height:24vmin;image-rendering:pixelated;margin-bottom:1vmin}"
     ].join("\n");
@@ -80,10 +88,56 @@
     } catch (e) { return false; }
   }
 
+  function touchSupported() {
+    try {
+      var caps = cast.framework.CastReceiverContext.getInstance().getDeviceCapabilities();
+      return !!(caps && caps.touch_input_supported);
+    } catch (e) { return false; }
+  }
+
+  /* Our layers are pointer-events:none (elementFromPoint would skip them), so allow hits for this one
+   * synchronous probe and restore at once. */
+  function topAt(x, y) {
+    var prev = [root.style.pointerEvents, qrBox.style.pointerEvents];
+    root.style.pointerEvents = "auto"; qrBox.style.pointerEvents = "auto";
+    var e = document.elementFromPoint(x, y);
+    root.style.pointerEvents = prev[0]; qrBox.style.pointerEvents = prev[1];
+    return e ? e.tagName.toLowerCase() + (e.id ? "#" + e.id : "") : "none";
+  }
+
+  /* What is actually on screen, for the Mac log: the element on top at the centre and at the QR,
+   * the framework's overlay (display, z-index) and the viewport. Strings and numbers only. */
+  function diag() {
+    var d = {};
+    try {
+      d.view = window.innerWidth + "x" + window.innerHeight + "@" + (window.devicePixelRatio || 1);
+      d.vis = document.visibilityState;
+      d.focus = document.hasFocus();
+      d.touch = touchSupported();
+      var tc = document.querySelector("touch-controls");
+      if (tc) { var cs = getComputedStyle(tc); d.touchControls = cs.display + "/z" + cs.zIndex; } else d.touchControls = "absent";
+      var cmp = document.querySelector("cast-media-player");
+      d.player = cmp ? getComputedStyle(cmp).display : "absent";
+      d.rootDisplay = getComputedStyle(root).display;
+      d.top = topAt(window.innerWidth / 2, window.innerHeight / 2);
+      if (qrBox.classList.contains("on")) {
+        var r = qrBox.getBoundingClientRect();
+        d.qrRect = Math.round(r.left) + "," + Math.round(r.top) + " " + Math.round(r.width) + "x" + Math.round(r.height);
+        d.qrTop = topAt(r.left + r.width / 2, r.top + r.height / 2);
+        d.qrImg = (qrImg.complete && qrImg.naturalWidth > 0) ? "loaded" : "not-loaded";
+      }
+    } catch (e) { d.error = String(e); }
+    return d;
+  }
+
   function render() {
     var video = isVideoPlaying();
     var show = !video && state.style !== "none";
     root.classList.toggle("on", show);
+    var qrOn = !video && !!(state.qr && state.qr.image);
+    document.body.classList.toggle("ps-overlay", show || qrOn);
+    document.body.classList.toggle("ps-cover", show);
+    document.body.classList.toggle("ps-touch", touchSupported());
     ["visualizer", "colorWash", "nowPlaying", "clockWeather"].forEach(function (k) {
       layers[k].classList.toggle("on", show && state.style === k);
     });
@@ -176,10 +230,10 @@
     state.np = msg.nowPlaying || null;
     render();
     var video = isVideoPlaying();
-    return { version: VERSION, style: state.style, lite: state.lite, video: video, qr: !!(state.qr && !video) };
+    return { screensVersion: VERSION, style: state.style, lite: state.lite, video: video, qr: !!(state.qr && !video), diag: diag() };
   }
 
   build();
   setInterval(render, 2000); // follows video load/unload and the minute
-  window.PartySyncScreens = { update: update, version: VERSION };
+  window.PartySyncScreens = { update: update, diag: diag, render: render, version: VERSION };
 })();
