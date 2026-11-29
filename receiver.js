@@ -6,10 +6,12 @@
  * screens.js's diag; a second ack follows 2.5 s later, after the framework's overlay has settled.
  * pp11 (PP-18): the `screen` message may carry `mirror`, drawn by mirror.js in its own muted
  * <video> (#ps-mirror-video) over the live WAV session; `mirrorFrame` feeds its JPEG fallback.
- * The sync loop must only ever touch the CAF media element, never the mirror's video. */
+ * The sync loop must only ever touch the CAF media element, never the mirror's video.
+ * pp12 (PP-20): touch.js — Spotify "Up next" BrowseContent on touch screens, carousel taps go to the Mac
+ * (LOAD with entity partysync:queue:… is dropped), a tap wakes the framework controls over the visuals. */
 (function () {
   const NAMESPACE = "urn:x-cast:com.partysync.sync";
-  const VERSION = "pp11-2026-11-28a";
+  const VERSION = "pp12-2026-11-28a";
   const DEADBAND = 0.025;
   const SEEK_THRESHOLD = 0.150;
   const MIN_RATE = 0.97;
@@ -178,6 +180,13 @@
         } catch (e) {}
       }
       var shown = window.PartySyncScreens.update(msg);
+      if (window.PartySyncTouch) {
+        // PP-20: Spotify "Up next" carousel (touch screens only; absent queue clears it).
+        try {
+          window.PartySyncTouch.setSender(function (body) { context.sendCustomMessage(NAMESPACE, sender, body); });
+          shown.touchUi = window.PartySyncTouch.update(msg.queue);
+        } catch (e) { shown.touchUi = { error: String(e) }; }
+      }
       context.sendCustomMessage(NAMESPACE, sender, Object.assign({ type: "screenAck", version: VERSION }, shown));
       setTimeout(function () {
         try {
@@ -193,6 +202,14 @@
     config.autoResumeDuration = 0.5;
     config.autoResumeNumberOfSegments = 1;
     return config;
+  });
+
+  // PP-20: a tap on the Hub's "Up next" carousel arrives as a LOAD with our entity. Forward it to the
+  // Mac and drop it (null), so the WAV stream playing now is never replaced. Every other LOAD
+  // (the Mac's own) passes through unchanged.
+  playerManager.setMessageInterceptor(cast.framework.messages.MessageType.LOAD, function (req) {
+    if (window.PartySyncTouch && window.PartySyncTouch.claimLoad(req)) return null;
+    return req;
   });
 
   context.addCustomMessageListener(NAMESPACE, onMessage);
