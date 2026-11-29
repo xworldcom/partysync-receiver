@@ -8,10 +8,14 @@
  * <video> (#ps-mirror-video) over the live WAV session; `mirrorFrame` feeds its JPEG fallback.
  * The sync loop must only ever touch the CAF media element, never the mirror's video.
  * pp12 (PP-20): touch.js — Spotify "Up next" BrowseContent on touch screens, carousel taps go to the Mac
- * (LOAD with entity partysync:queue:… is dropped), a tap wakes the framework controls over the visuals. */
+ * (LOAD with entity partysync:queue:… is dropped), a tap wakes the framework controls over the visuals.
+ * pp13: the framework's touch controls and carousel are gone (they paused/replaced the party stream on the
+ * Basement Hub, Nov 29). touch.js draws "Up next" itself. While the party WAV plays, PAUSE / SEEK / media STOP /
+ * queue skips are refused here (the Mac never sends them for WAV; only LOAD, PLAY, GET_STATUS), and a
+ * PAUSED player is resumed at once and reported to the Mac as a `guard` message. */
 (function () {
   const NAMESPACE = "urn:x-cast:com.partysync.sync";
-  const VERSION = "pp12-2026-11-28a";
+  const VERSION = "pp13-2026-11-29c";
   const DEADBAND = 0.025;
   const SEEK_THRESHOLD = 0.150;
   const MIN_RATE = 0.97;
@@ -181,7 +185,7 @@
       }
       var shown = window.PartySyncScreens.update(msg);
       if (window.PartySyncTouch) {
-        // PP-20: Spotify "Up next" carousel (touch screens only; absent queue clears it).
+        // Spotify "Up next" (touch screens only; pp13 draws it in our own panel; absent queue hides it).
         try {
           window.PartySyncTouch.setSender(function (body) { context.sendCustomMessage(NAMESPACE, sender, body); });
           shown.touchUi = window.PartySyncTouch.update(msg.queue);
@@ -204,13 +208,64 @@
     return config;
   });
 
-  // PP-20: a tap on the Hub's "Up next" carousel arrives as a LOAD with our entity. Forward it to the
-  // Mac and drop it (null), so the WAV stream playing now is never replaced. Every other LOAD
-  // (the Mac's own) passes through unchanged.
-  playerManager.setMessageInterceptor(cast.framework.messages.MessageType.LOAD, function (req) {
-    if (window.PartySyncTouch && window.PartySyncTouch.claimLoad(req)) return null;
-    return req;
+  // pp13: the party WAV must never be paused, sought, stopped or skipped by anything on the device (touch
+  // controls, a stray sender, a voice command). The Mac's WAV path only sends LOAD / PLAY / GET_STATUS.
+  // Video (VideoParty) still gets PAUSE/SEEK from the Mac, so this only applies while the WAV plays.
+  function partyWavPlaying() {
+    try {
+      const mi = playerManager.getMediaInformation();
+      return !!(mi && String(mi.contentType || "").toLowerCase() === "audio/wav");
+    } catch (e) { return false; }
+  }
+
+  function tellMac(body) {
+    const senders = (context.getSenders && context.getSenders()) || [];
+    const id = lastSenderId || (senders[0] && (senders[0].id || senders[0].senderId));
+    if (!id) return;
+    try { context.sendCustomMessage(NAMESPACE, id, Object.assign({ version: VERSION }, body)); } catch (e) {}
+  }
+
+  function refusal() {
+    try {
+      const m = cast.framework.messages;
+      const err = new m.ErrorData(m.ErrorType.INVALID_REQUEST);
+      if (m.ErrorReason && m.ErrorReason.NOT_SUPPORTED) err.reason = m.ErrorReason.NOT_SUPPORTED;
+      return err;
+    } catch (e) { return null; }
+  }
+
+  // pp13c: only types CAF's PlayerManager accepts. QUEUE_NEXT / QUEUE_PREV / QUEUE_SHUFFLE are in the
+  // MessageType enum but setMessageInterceptor throws "Unknown message type" for them, which aborted this
+  // script before context.start() → CAST_INIT_TIMEOUT on every device (pp13b, Nov 29 14:49). A failed
+  // guard must never stop the receiver from starting, so each one is isolated.
+  const GUARDED = ["PAUSE", "SEEK", "STOP", "SKIP_AD", "QUEUE_UPDATE", "QUEUE_INSERT", "QUEUE_REMOVE", "QUEUE_REORDER", "SET_PLAYBACK_RATE"];
+  GUARDED.forEach(function (name) {
+    const type = cast.framework.messages.MessageType[name];
+    if (!type) return;
+    try {
+      playerManager.setMessageInterceptor(type, function (req) {
+        if (!partyWavPlaying()) return req;
+        tellMac({ type: "guard", what: "refused " + name, sender: String((req && req.senderId) || "") });
+        return refusal();
+      });
+    } catch (e) {}
   });
+
+  // Belt and braces: if the player still ends up PAUSED on the party WAV (a path that skips the message
+  // pipeline), resume it at once. Buffering is a different state and is left to the framework.
+  let resumedAt = 0;
+  setInterval(function () {
+    try {
+      if (!partyWavPlaying()) return;
+      const st = playerManager.getPlayerState && playerManager.getPlayerState();
+      if (st !== "PAUSED") return;
+      const now = Date.now();
+      if (now - resumedAt < 2000) return;
+      resumedAt = now;
+      playerManager.play();
+      tellMac({ type: "guard", what: "resumed a pause the Mac did not ask for" });
+    } catch (e) {}
+  }, 250);
 
   context.addCustomMessageListener(NAMESPACE, onMessage);
 
