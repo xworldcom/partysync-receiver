@@ -12,7 +12,7 @@
  * No `mirror` field (older Macs, mirror off) = this file does nothing. */
 (function () {
   "use strict";
-  var VERSION = "pp11-2026-11-28d";
+  var VERSION = "pp11-2026-11-28e";
   var HLS_SRC = "vendor/hls.light.min.js?v=1.7.4";
   var START_TIMEOUT_MS = 12000;
   var STALL_MS = 15000;
@@ -48,22 +48,30 @@
     video.addEventListener("canplay", tryPlay);
     document.addEventListener("visibilitychange", function () {
       if (!document.hidden) { tryPlay(); return; }
-      // Nest Hub: a second <video> made the page hidden and it never played (PP-18 live test).
-      // Never leave a screen dark: drop to JPEG frames, which kept the Hub page visible.
+      // Chrome will not play a <video> in a hidden page, so a hidden screen gets JPEG frames instead
+      // (they resume painting the moment it is shown). PP-18 live tests: Nest Hubs hide the page on
+      // their own (screen styles too, no mirror needed); the mirror is not what hides it.
       if (cur && cur.ready && path !== "jpeg" && path !== "none") startJpeg("page hidden after video start");
     });
   }
 
   /* What the mirror layer is really drawing, for the Mac log (strings/numbers only). */
+  /* Paint probe: requestAnimationFrame only runs while the page is really being rendered, so
+   * frames painted in the last 10 s tell whether "vis=hidden" means nothing is drawn. */
+  var rafCount = 0, rafLast = 0;
+  (function rafTick() { rafCount++; requestAnimationFrame(rafTick); })();
+  function paints() { var n = rafCount - rafLast; rafLast = rafCount; return n; }
+
   function stats() {
     var s = "";
     try {
-      if (path === "jpeg") return "jpeg frames=" + frames + " img=" + img.naturalWidth + "x" + img.naturalHeight;
+      if (path === "jpeg") return "jpeg frames=" + frames + " img=" + img.naturalWidth + "x" + img.naturalHeight +
+        " vis=" + document.visibilityState + " raf=" + paints();
       var q = video.getVideoPlaybackQuality ? video.getVideoPlaybackQuality() : null;
       s = "t=" + video.currentTime.toFixed(1) + " " + video.videoWidth + "x" + video.videoHeight +
         (q ? " decoded=" + q.totalVideoFrames + " dropped=" + q.droppedVideoFrames : "") +
         " paused=" + video.paused + " muted=" + video.muted + " vis=" + document.visibilityState +
-        (playErr ? " playErr=" + playErr : "");
+        (playErr ? " playErr=" + playErr : "") + " raf=" + paints();
       if (hls && hls.latency != null && isFinite(hls.latency)) s += " latency=" + hls.latency.toFixed(1);
     } catch (e) { s = "err " + e; }
     return s;
