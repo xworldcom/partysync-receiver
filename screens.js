@@ -10,7 +10,7 @@
  * (cross-origin) or move the audio path the sync loop measures. */
 (function () {
   "use strict";
-  var VERSION = "pp13-2026-11-29e";
+  var VERSION = "pp13-2026-11-29f";
   var state = { style: "none", lite: false, qr: null, np: null };
   var root, layers = {}, qrBox, qrImg, qrLabel, raf = 0, lastFrame = 0, weather = null, weatherAt = 0;
 

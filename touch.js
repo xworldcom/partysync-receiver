@@ -16,7 +16,7 @@
  * `queue.playNext` (else the mark is dropped after CONFIRM_MS). Panel sits LEFT of the album art; no hint text.
  * Every tap is reported once per wake so delivery stays visible in the Mac log. */
 (function () {
-  var VERSION = "pp13-2026-11-29e";
+  var VERSION = "pp13-2026-11-29f";
   var PEEK_MS = 15000;
   var MAX_ROWS = 20;           // what the Mac sends (SpotifyQueue.maxItems)
   var CONFIRM_MS = 10000;      // optimistic "Playing next" mark without the Mac's confirmation
@@ -30,6 +30,7 @@
   var macPending = [];         // queue.pending from the Mac (pp13e): sent to Spotify, not in its snapshot yet
   var pendings = [];           // [{ uri, item, at }] — tapped here, in tap order, waiting for the Mac to confirm
   var lastSig = "";
+  var lastRowsSig = "";        // pp13f: what we last reported drawing (diagnostics to the Mac log)
   var peekTimer = 0;
   var pickedAt = 0;
   var panel, head, list;
@@ -153,12 +154,17 @@
     return out.map(function (r, i) { return { it: r.it, next: r.q && i === 0, queued: r.q && i > 0 }; });
   }
 
-  function draw(keepScroll) {
+  function draw(keepScroll, why) {
     head.innerHTML = "";
     head.appendChild(document.createTextNode("Up next"));
     if (current) { var sm = document.createElement("small"); sm.textContent = "Now: " + current; head.appendChild(sm); }
     list.innerHTML = "";
-    rows().forEach(function (r) {
+    var rs = rows();
+    /* pp13f diag (Kevin 5:05 PM: "the song I click still jumps around"): report every change of the drawn
+     * order to the Mac log, so a jump can be traced to the message that caused it. */
+    var rsig = rs.slice(0, 6).map(function (r) { return (r.next ? "N:" : r.queued ? "Q:" : "-:") + String(r.it.title || "").slice(0, 24); }).join(" | ");
+    if (rsig !== lastRowsSig) { lastRowsSig = rsig; report({ type: "upnextRows", version: VERSION, why: why || "?", rows: rsig }); }
+    rs.forEach(function (r) {
       var it = r.it;
       var row = el("div", r.next ? "r next" : r.queued ? "r queued" : "r", list);
       row.setAttribute("data-uri", uriOf(it.entity));
@@ -225,9 +231,9 @@
     pendings.push(w);
     setTimeout(function () {                             // the Mac never confirmed (Spotify refused, offline…)
       var k = pendings.indexOf(w);
-      if (k >= 0) { pendings.splice(k, 1); draw(true); }
+      if (k >= 0) { pendings.splice(k, 1); draw(true, "expire"); }
     }, CONFIRM_MS);
-    draw(false);                                         // instant: song moves up (after earlier picks) with its badge
+    draw(false, "tap");                                  // instant: song moves up (after earlier picks) with its badge
     report({ type: "queuePick", version: VERSION, entity: String(it.entity), title: String(it.title || "") });
   }
 
@@ -261,14 +267,17 @@
     if (!touchSupported()) return { touch: false };
     var next = q && q.items && q.items.length ? q.items.slice(0, MAX_ROWS) : [];
     var cur = q && typeof q.current === "string" ? q.current : "";
-    var pk = q && q.picked && q.picked.length ? q.picked.map(String)
-           : (q && typeof q.playNext === "string" && q.playNext ? [q.playNext] : []);   // older Mac builds
+    /* pp13f root cause (Kevin 5:05 PM): with a pending pick and no confirmed one, the Mac sends picked=[]
+     * and playNext=<the pending pick>; the old-Mac fallback below turned that into a CONFIRMED pick, so the
+     * row was drawn at its stale old spot. The fallback now applies only to Macs that send no `picked`. */
+    var pk = q && Array.isArray(q.picked) ? q.picked.map(String)
+           : (q && typeof q.playNext === "string" && q.playNext ? [q.playNext] : []);   // older Mac builds (no `picked`)
     var pend = q && q.pending && q.pending.length ? q.pending.map(String) : [];
     var sig = next.map(function (i) { return i.entity; }).join("|") + "#" + cur + "#" + pk.join("|") + "#" + pend.join("|");
     if (sig !== lastSig) {
       lastSig = sig; items = next; current = cur; picked = pk; macPending = pend;
       pendings = pendings.filter(function (w) { return picked.indexOf(w.uri) < 0; });
-      draw(true);
+      draw(true, "mac");
     }
     render();
     return { touch: true, queue: items.length, playNext: (picked.length > 0 || pendings.length > 0 || macPending.length > 0), picked: picked.length, pending: macPending.length,
