@@ -48,8 +48,9 @@
     video.addEventListener("canplay", tryPlay);
     document.addEventListener("visibilitychange", function () {
       if (!document.hidden) { tryPlay(); return; }
-      // Nest Hub: a second <video> made the page hidden and it never played (PP-18 live test).
-      // Never leave a screen dark: drop to JPEG frames, which kept the Hub page visible.
+      // Chrome will not play a <video> in a hidden page, so a hidden screen gets JPEG frames instead
+      // (they resume painting the moment it is shown). PP-18 live tests: Nest Hubs hide the page on
+      // their own (screen styles too, no mirror needed); the mirror is not what hides it.
       if (cur && cur.ready && path !== "jpeg" && path !== "none") startJpeg("page hidden after video start");
     });
   }
