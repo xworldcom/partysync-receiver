@@ -12,7 +12,7 @@
  * No `mirror` field (older Macs, mirror off) = this file does nothing. */
 (function () {
   "use strict";
-  var VERSION = "pp11-2026-11-28a";
+  var VERSION = "pp11-2026-11-28b";
   var HLS_SRC = "vendor/hls.light.min.js?v=1.7.4";
   var START_TIMEOUT_MS = 12000;
   var STALL_MS = 15000;
@@ -46,10 +46,27 @@
     });
   }
 
+  /* What the mirror layer is really drawing, for the Mac log (strings/numbers only). */
+  function stats() {
+    var s = "";
+    try {
+      if (path === "jpeg") return "jpeg frames=" + frames + " img=" + img.naturalWidth + "x" + img.naturalHeight;
+      var q = video.getVideoPlaybackQuality ? video.getVideoPlaybackQuality() : null;
+      s = "t=" + video.currentTime.toFixed(1) + " " + video.videoWidth + "x" + video.videoHeight +
+        (q ? " decoded=" + q.totalVideoFrames + " dropped=" + q.droppedVideoFrames : "") +
+        " paused=" + video.paused + " muted=" + video.muted;
+      if (hls && hls.latency != null && isFinite(hls.latency)) s += " latency=" + hls.latency.toFixed(1);
+    } catch (e) { s = "err " + e; }
+    return s;
+  }
+
   function ack(reason) {
     if (!send || !cur) return;
-    try { send({ type: "mirrorAck", version: VERSION, id: cur.id, state: state, path: path, reason: reason || "", frames: frames }); } catch (e) {}
+    try { send({ type: "mirrorAck", version: VERSION, id: cur.id, state: state, path: path, reason: reason || "", frames: frames, stats: stats() }); } catch (e) {}
   }
+
+  /* Heartbeat while a mirror is up: proof it keeps playing (or not), every 10 s. */
+  setInterval(function () { if (cur && state !== "off") ack(); }, 10000);
 
   function setState(s, p, reason) {
     if (s === state && p === path && !reason) return;
