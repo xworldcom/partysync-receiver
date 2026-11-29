@@ -15,7 +15,7 @@
  * PAUSED player is resumed at once and reported to the Mac as a `guard` message. */
 (function () {
   const NAMESPACE = "urn:x-cast:com.partysync.sync";
-  const VERSION = "pp13-2026-11-29c";
+  const VERSION = "pp13-2026-11-29d";
   const DEADBAND = 0.025;
   const SEEK_THRESHOLD = 0.150;
   const MIN_RATE = 0.97;
