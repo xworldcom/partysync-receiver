@@ -10,7 +10,7 @@
  * (cross-origin) or move the audio path the sync loop measures. */
 (function () {
   "use strict";
-  var VERSION = "pp13-2026-11-29b";
+  var VERSION = "pp11-2026-11-28a";
   var state = { style: "none", lite: false, qr: null, np: null };
   var root, layers = {}, qrBox, qrImg, qrLabel, raf = 0, lastFrame = 0, weather = null, weatherAt = 0;
 
@@ -27,8 +27,8 @@
       "#ps-root{position:fixed;inset:0;z-index:2147483000;display:none;overflow:hidden;background:#000;color:#fff;font-family:'Google Sans',Roboto,Helvetica,Arial,sans-serif}",
       "#ps-root.on{display:block}",
       "#ps-root,.ps-layer{pointer-events:none}",
-      "body.ps-overlay touch-controls{display:none !important}",
-      "body.ps-cover.ps-touch cast-media-player{display:none !important}",
+      "body.ps-overlay:not(.ps-awake) touch-controls{display:none !important}",
+      "body.ps-cover.ps-touch:not(.ps-awake) cast-media-player{display:none !important}",
       ".ps-layer{position:absolute;inset:0;display:none}",
       ".ps-layer.on{display:block}",
       "#ps-viz canvas{width:100%;height:100%;display:block}",
@@ -154,7 +154,6 @@
     qrLabel.textContent = (q && q.label) || "";
     renderNowPlaying();
     tickClock();
-    if (window.PartySyncTouch && window.PartySyncTouch.render) window.PartySyncTouch.render();
     if (show && state.style === "visualizer") startViz(); else stopViz();
   }
 
@@ -242,7 +241,5 @@
 
   build();
   setInterval(render, 2000); // follows video load/unload and the minute
-  /* For touch.js (pp13): which style is drawn and whether video or the mirror covers it. */
-  function publicState() { return { style: state.style, covered: isVideoPlaying() || mirrorOn() }; }
-  window.PartySyncScreens = { update: update, diag: diag, render: render, state: publicState, version: VERSION };
+  window.PartySyncScreens = { update: update, diag: diag, render: render, version: VERSION };
 })();
