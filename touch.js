@@ -1,99 +1,263 @@
-/* PartySync receiver touch (PP-20, pp12). Touch screens only (Nest Hub); TVs never run any of this.
- * - The Mac's `screen` message may carry `queue` (Spotify "Up next"). We hand it to the Cast framework
- *   as BrowseContent, so the Hub's own touch controls show a scrollable carousel.
- * - A tap on a carousel item arrives as a LOAD whose media.entity is "partysync:queue:<i>:<uri>".
- *   receiver.js's LOAD interceptor passes it here; we tell the Mac and drop the LOAD, so the
- *   music playing now is never replaced.
- * - Balance with PP-16 (visuals hide the framework's touch layer): a raw tap anywhere wakes the
- *   controls (body.ps-awake) for IDLE_MS; with no touches the visuals come back.
- * - The first raw touches are reported to the Mac ("touch" message) so delivery can be checked
- *   from the Mac log. */
+/* PartySync receiver touch (pp13). Touch screens only (Nest Hub); TVs never run any of this.
+ *
+ * Why pp13 replaced pp12 (Basement Hub, Nov 29 1:49–1:55 PM ET):
+ * - pp12 showed the Cast framework's own <touch-controls> for 15 s after a tap. Its buttons talk to the
+ *   media session: the next tap paused the party stream (MEDIA_STATUS paused 13:49:41, no PAUSE from the Mac),
+ *   then a +15 s seek, then a tap on its "Up next" BrowseContent carousel became a real LOAD. The framework
+ *   ended our WAV session (idle/interrupted 13:50:13.433) BEFORE our LOAD interceptor ran (queuePick reached
+ *   the Mac 383 ms later), and dropping that LOAD left the player answering nothing until the Mac re-LOADed.
+ * - While mirroring, mirror.js hid <touch-controls> with no wake exception, so the carousel never showed.
+ * So pp13 never shows the framework's touch layer and never hands it media items. "Up next" is our own
+ * panel: beside the album art on Now playing, and slid in over any other style or the mirror on a tap.
+ * Raw touches do reach the page on the Hub (pointerdown/touchstart/mousedown at 13:42:01 on Basement).
+ * Scrolling is our own drag handling; a tap on a row sends queuePick to the Mac, which adds the song to Spotify's
+ * queue so it plays NEXT (pp13b, Kevin 2:21 PM: no instant skip — with the house delay a skip looked like nothing
+ * happened). The tapped song jumps to the top with a "Playing next" badge at once; the Mac confirms it with
+ * `queue.playNext` (else the mark is dropped after CONFIRM_MS). Panel sits LEFT of the album art; no hint text.
+ * Every tap is reported once per wake so delivery stays visible in the Mac log. */
 (function () {
-  var VERSION = "pp12-2026-11-28a";
-  var IDLE_MS = 15000;
+  var VERSION = "pp13-2026-11-29b";
+  var PEEK_MS = 15000;
+  var MAX_ROWS = 20;           // what the Mac sends (SpotifyQueue.maxItems)
+  var CONFIRM_MS = 10000;      // optimistic "Playing next" mark without the Mac's confirmation
+  var TAP_SLOP = 12;           // px of finger travel that still counts as a tap
+  var PICK_LOCK_MS = 1000;
   var PREFIX = "partysync:queue:";
-  var send = null;          // function(body) set by receiver.js
+  var send = null;
+  var items = [];
+  var current = "";
+  var confirmed = "";          // queue.playNext from the Mac (Spotify accepted it, not yet playing)
+  var pending = null;          // { uri, item, at } — tapped here, waiting for the Mac to confirm
+  var confirmTimer = 0;
   var lastSig = "";
-  var idleTimer = 0;
-  var reported = 0;
+  var peekTimer = 0;
+  var pickedAt = 0;
+  var panel, head, list;
+  var drag = null;
 
   function ctx() { return cast.framework.CastReceiverContext.getInstance(); }
-
   function touchSupported() {
     try { var c = ctx().getDeviceCapabilities(); return !!(c && c.touch_input_supported); } catch (e) { return false; }
   }
-
   function setSender(fn) { send = fn; }
+  function report(body) { if (send) { try { send(body); } catch (e) {} } }
 
-  function awake() { return document.body.classList.contains("ps-awake"); }
+  function css() {
+    var s = document.createElement("style");
+    s.textContent = [
+      /* The framework's touch layer is never shown on touch screens: its play/pause/seek/carousel act on the
+       * party stream. The default player stays visible (style "none") but takes no touches. */
+      "body.ps-touch touch-controls{display:none !important}",
+      "body.ps-touch cast-media-player{pointer-events:none !important}",
+      "#ps-upnext{position:fixed;top:4vmin;left:4vmin;bottom:4vmin;width:36vw;z-index:2147483004;display:none;flex-direction:column;" +
+        "background:rgba(12,12,16,.82);border-radius:2.4vmin;color:#fff;font-family:'Google Sans',Roboto,Helvetica,Arial,sans-serif;" +
+        "box-shadow:0 1vmin 5vmin rgba(0,0,0,.5);overflow:hidden;pointer-events:auto;touch-action:none;user-select:none;-webkit-user-select:none}",
+      "#ps-upnext.on{display:flex}",
+      "#ps-upnext .h{flex:none;padding:2.2vmin 3vmin 1.2vmin;font-size:3.4vmin;font-weight:700;letter-spacing:.02em}",
+      "#ps-upnext .h small{display:block;font-size:2.4vmin;font-weight:400;opacity:.65;margin-top:.4vmin;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}",
+      "#ps-upnext .l{flex:1;overflow:hidden;position:relative}",
+      "#ps-upnext .rows{position:absolute;left:0;right:0;top:0;will-change:transform}",
+      "#ps-upnext .r{display:flex;align-items:center;gap:2vmin;padding:1.3vmin 3vmin;min-height:9vmin;box-sizing:border-box}",
+      "#ps-upnext .r.hit{background:rgba(255,255,255,.18)}",
+      "#ps-upnext .r.next{background:rgba(0,194,255,.28)}",
+      "#ps-upnext .b{display:inline-block;margin-bottom:.5vmin;padding:.2vmin 1.2vmin;border-radius:1vmin;background:#00c2ff;color:#001a24;font-size:2vmin;font-weight:700;letter-spacing:.03em;text-transform:uppercase}",
+      "#ps-upnext .i{flex:none;width:7.5vmin;height:7.5vmin;border-radius:1vmin;background:#333 center/cover}",
+      "#ps-upnext .tx{min-width:0;flex:1}",
+      "#ps-upnext .t{font-size:2.9vmin;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}",
+      "#ps-upnext .a{font-size:2.4vmin;opacity:.7;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}",
+      /* Now playing with a queue: art + title move right so the list sits LEFT of the album art. */
+      "body.ps-upnext-dock #ps-np{padding-left:calc(36vw + 8vmin);padding-right:4vw;gap:4vw}",
+      "body.ps-upnext-dock #ps-np .txt{max-width:28vw}"
+    ].join("\n");
+    document.head.appendChild(s);
+  }
 
-  function wake(ev) {
+  function el(tag, cls, parent) { var e = document.createElement(tag); if (cls) e.className = cls; parent.appendChild(e); return e; }
+
+  function build() {
+    css();
+    panel = el("div", "", document.body); panel.id = "ps-upnext";
+    head = el("div", "h", panel);
+    var l = el("div", "l", panel);
+    list = el("div", "rows", l);
+    panel.addEventListener("pointerdown", down, { passive: true });
+    panel.addEventListener("touchstart", down, { passive: true });
+    window.addEventListener("pointermove", move, { passive: true });
+    window.addEventListener("touchmove", move, { passive: true });
+    window.addEventListener("pointerup", up, { passive: true });
+    window.addEventListener("touchend", up, { passive: true });
+    window.addEventListener("pointercancel", cancel, { passive: true });
+    window.addEventListener("touchcancel", cancel, { passive: true });
+  }
+
+  // ---- what to show
+  function styleNow() {
+    var s = window.PartySyncScreens && window.PartySyncScreens.state ? window.PartySyncScreens.state() : null;
+    return s || { style: "none", covered: false };
+  }
+  function docked() {
+    var s = styleNow();
+    return items.length > 0 && s.style === "nowPlaying" && !s.covered;
+  }
+  function peeking() { return peekTimer !== 0; }
+
+  function render() {
+    if (!panel) return;
+    var touch = touchSupported();
+    document.body.classList.toggle("ps-touch", touch);
+    var dock = touch && docked();
+    var show = touch && items.length > 0 && (dock || peeking());
+    document.body.classList.toggle("ps-upnext-dock", dock);
+    panel.classList.toggle("on", show);
+  }
+
+  function uriOf(entity) {
+    var e = String(entity || "");
+    if (e.indexOf(PREFIX) !== 0) return "";
+    var rest = e.slice(PREFIX.length), c = rest.indexOf(":");
+    return c < 0 ? "" : rest.slice(c + 1);
+  }
+
+  /* The song set to play next: tapped here (until confirmed or CONFIRM_MS) or confirmed by the Mac. */
+  function markUri() { return pending ? pending.uri : confirmed; }
+
+  /* Rows: the marked song first with its badge, then the rest without it (Spotify also lists its original slot). */
+  function rows() {
+    var mark = markUri();
+    if (!mark) return items.map(function (it) { return { it: it, next: false }; });
+    var marked = null, rest = [];
+    items.forEach(function (it) { if (uriOf(it.entity) === mark) { if (!marked) marked = it; } else rest.push(it); });
+    if (!marked && pending && pending.uri === mark) marked = pending.item;
+    var out = rest.map(function (it) { return { it: it, next: false }; });
+    if (marked) out.unshift({ it: marked, next: true });
+    return out;
+  }
+
+  function draw(keepScroll) {
+    head.innerHTML = "";
+    head.appendChild(document.createTextNode("Up next"));
+    if (current) { var sm = document.createElement("small"); sm.textContent = "Now: " + current; head.appendChild(sm); }
+    list.innerHTML = "";
+    rows().forEach(function (r) {
+      var it = r.it;
+      var row = el("div", r.next ? "r next" : "r", list);
+      row.setAttribute("data-uri", uriOf(it.entity));
+      row.setAttribute("data-entity", String(it.entity || ""));
+      var im = el("div", "i", row);
+      if (it.art && String(it.art).indexOf("https://") === 0) im.style.backgroundImage = "url(\"" + String(it.art).replace(/"/g, "") + "\")";
+      var tx = el("div", "tx", row);
+      if (r.next) el("div", "b", tx).textContent = "Playing next";
+      el("div", "t", tx).textContent = String(it.title || "");
+      el("div", "a", tx).textContent = String(it.artist || "");
+    });
+    setScroll(keepScroll ? scrollY : 0);
+  }
+
+  // ---- our own drag-to-scroll + tap (no reliance on native scrolling on the Hub)
+  var scrollY = 0;
+  function maxScroll() { var l = list.parentNode; return Math.max(0, list.scrollHeight - l.clientHeight); }
+  function setScroll(y) { scrollY = Math.max(0, Math.min(maxScroll(), y)); list.style.transform = "translateY(" + (-scrollY) + "px)"; }
+  function pt(ev) { var t = ev.touches && ev.touches[0] || ev.changedTouches && ev.changedTouches[0]; return t ? { x: t.clientX, y: t.clientY } : { x: ev.clientX, y: ev.clientY }; }
+
+  function down(ev) {
+    if (drag && ev.type === "pointerdown" && drag.kind === "touch") return; // same finger, second event family
+    var p = pt(ev);
+    var row = ev.target && ev.target.closest ? ev.target.closest(".r") : null;
+    drag = { kind: ev.type === "touchstart" ? "touch" : "pointer", y0: p.y, x0: p.x, s0: scrollY, moved: false, row: row };
+    if (row) row.classList.add("hit");
+    holdPeek();
+  }
+  function move(ev) {
+    if (!drag) return;
+    if (ev.type === "pointermove" && drag.kind === "touch") return;
+    var p = pt(ev);
+    if (Math.abs(p.y - drag.y0) > TAP_SLOP || Math.abs(p.x - drag.x0) > TAP_SLOP) {
+      drag.moved = true;
+      if (drag.row) { drag.row.classList.remove("hit"); drag.row = null; }
+    }
+    if (drag.moved) setScroll(drag.s0 - (p.y - drag.y0));
+  }
+  function up(ev) {
+    if (!drag) return;
+    if (ev.type === "pointerup" && drag.kind === "touch") return;
+    var d = drag; drag = null;
+    if (d.row) d.row.classList.remove("hit");
+    if (!d.moved && d.row) pick(d.row);
+    holdPeek();
+  }
+  function cancel() { if (drag && drag.row) drag.row.classList.remove("hit"); drag = null; }
+
+  function itemFor(entity) {
+    for (var k = 0; k < items.length; k++) if (items[k].entity === entity) return items[k];
+    return null;
+  }
+
+  function pick(row) {
+    var entity = row.getAttribute("data-entity"), uri = row.getAttribute("data-uri");
+    var it = itemFor(entity) || (pending && pending.uri === uri ? pending.item : null);
+    if (!it || !uri) return;
+    if (uri === markUri()) return;                       // already playing next: a second tap does nothing
+    var now = Date.now();
+    if (now - pickedAt < PICK_LOCK_MS) return;           // finger bounce / double tap on another row
+    pickedAt = now;
+    pending = { uri: uri, item: it, at: now };
+    clearTimeout(confirmTimer);
+    confirmTimer = setTimeout(function () {             // the Mac never confirmed (Spotify refused, offline…)
+      if (pending && pending.uri === uri && confirmed !== uri) { pending = null; draw(false); }
+    }, CONFIRM_MS);
+    draw(false);                                         // instant: song jumps to the top with "Playing next"
+    report({ type: "queuePick", version: VERSION, entity: String(it.entity), title: String(it.title || "") });
+  }
+
+  // ---- tap anywhere: show the panel for a while (never touches playback)
+  function holdPeek() {
+    clearTimeout(peekTimer);
+    peekTimer = setTimeout(function () { peekTimer = 0; render(); }, PEEK_MS);
+    render();
+  }
+  var lastReportAt = 0;
+  function onTouch(ev) {
     if (!touchSupported()) return;
-    var was = awake();
-    document.body.classList.add("ps-awake");
-    clearTimeout(idleTimer);
-    idleTimer = setTimeout(function () {
-      document.body.classList.remove("ps-awake");
-      if (window.PartySyncScreens) window.PartySyncScreens.render();
-    }, IDLE_MS);
-    if (!was && window.PartySyncScreens) window.PartySyncScreens.render();
-    if (reported < 3 && send && ev) {
-      reported++;
-      var t = ev.touches && ev.touches[0];
-      var x = t ? t.clientX : ev.clientX, y = t ? t.clientY : ev.clientY;
-      var path = ev.composedPath ? ev.composedPath() : [];
-      var top = path.length ? path[0] : ev.target;
-      try {
-        send({ type: "touch", version: VERSION, kind: ev.type, x: Math.round(x || 0), y: Math.round(y || 0),
-               target: top && top.tagName ? top.tagName.toLowerCase() : "?", wasAwake: was });
-      } catch (e) {}
+    var inPanel = panel && panel.contains(ev.target);
+    var wasShown = panel && panel.classList.contains("on");
+    if (!inPanel) holdPeek();
+    var now = Date.now();
+    if (now - lastReportAt > 2000 && (ev.type === "pointerdown" || ev.type === "touchstart")) {
+      lastReportAt = now;
+      var p = pt(ev);
+      report({ type: "touch", version: VERSION, kind: ev.type, x: Math.round(p.x || 0), y: Math.round(p.y || 0),
+               target: inPanel ? "upnext" : (ev.target && ev.target.tagName ? ev.target.tagName.toLowerCase() : "?"),
+               panel: wasShown ? "shown" : "hidden", queue: items.length });
     }
   }
-
-  ["touchstart", "pointerdown", "mousedown", "click"].forEach(function (k) {
-    document.addEventListener(k, wake, { capture: true, passive: true });
+  ["pointerdown", "touchstart"].forEach(function (k) {
+    document.addEventListener(k, onTouch, { capture: true, passive: true });
   });
 
-  function browseItems(q) {
-    var ui = cast.framework.ui;
-    return (q.items || []).slice(0, 20).map(function (it) {
-      var b = new ui.BrowseItem();
-      b.entity = String(it.entity || "");
-      b.title = String(it.title || "");
-      b.subtitle = String(it.artist || "");
-      if (it.art && String(it.art).indexOf("https://") === 0) b.image = new cast.framework.messages.Image(String(it.art));
-      b.imageType = ui.BrowseImageType.MUSIC_TRACK;
-      return b;
-    });
-  }
-
-  /* Called with every `screen` message. Missing/empty queue clears the carousel. */
+  /* Called with every `screen` message. Missing/empty queue hides the panel. */
   function update(q) {
     if (!touchSupported()) return { touch: false };
-    var items = q && q.items && q.items.length ? q.items : [];
-    var sig = items.map(function (i) { return i.entity; }).join("|");
-    if (sig === lastSig) return { touch: true, queue: items.length };
-    lastSig = sig;
-    try {
-      var controls = cast.framework.ui.Controls.getInstance();
-      if (!items.length) { controls.setBrowseContent(null); return { touch: true, queue: 0 }; }
-      var bc = new cast.framework.ui.BrowseContent();
-      bc.title = "Up next";
-      bc.items = browseItems(q);
-      bc.targetAspectRatio = cast.framework.ui.BrowseImageAspectRatio.SQUARE_1_TO_1;
-      controls.setBrowseContent(bc);
-      return { touch: true, queue: items.length };
-    } catch (e) { return { touch: true, queue: items.length, error: String(e) }; }
+    var next = q && q.items && q.items.length ? q.items.slice(0, MAX_ROWS) : [];
+    var cur = q && typeof q.current === "string" ? q.current : "";
+    var conf = q && typeof q.playNext === "string" ? q.playNext : "";
+    var sig = next.map(function (i) { return i.entity; }).join("|") + "#" + cur + "#" + conf;
+    if (sig !== lastSig) {
+      lastSig = sig; items = next; current = cur; confirmed = conf;
+      if (pending && conf === pending.uri) { pending = null; clearTimeout(confirmTimer); }
+      draw(true);
+    }
+    render();
+    return { touch: true, queue: items.length, playNext: markUri() ? true : false,
+             panel: panel.classList.contains("on") ? (docked() ? "docked" : "peek") : "hidden", own: true };
   }
 
-  /* LOAD interceptor helper: true when this LOAD was a carousel tap (already forwarded). */
-  function claimLoad(req) {
-    var ent = req && req.media && typeof req.media.entity === "string" ? req.media.entity : "";
-    if (ent.indexOf(PREFIX) !== 0) return false;
-    if (send) { try { send({ type: "queuePick", version: VERSION, entity: ent }); } catch (e) {} }
-    wake(null);
-    return true;
+  /* The framework's carousel is never used: clear any left behind. */
+  function clearFrameworkCarousel() {
+    try { cast.framework.ui.Controls.getInstance().setBrowseContent(null); } catch (e) {}
   }
 
-  window.PartySyncTouch = { update: update, claimLoad: claimLoad, setSender: setSender, awake: awake, version: VERSION };
+  build();
+  if (touchSupported()) clearFrameworkCarousel();
+  setInterval(render, 1000);
+  window.PartySyncTouch = { update: update, setSender: setSender, render: render, version: VERSION };
 })();
