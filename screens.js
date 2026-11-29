@@ -10,7 +10,7 @@
  * (cross-origin) or move the audio path the sync loop measures. */
 (function () {
   "use strict";
-  var VERSION = "pp10-2026-11-28a";
+  var VERSION = "pp11-2026-11-28a";
   var state = { style: "none", lite: false, qr: null, np: null };
   var root, layers = {}, qrBox, qrImg, qrLabel, raf = 0, lastFrame = 0, weather = null, weatherAt = 0;
 
@@ -130,8 +130,13 @@
     return d;
   }
 
+  /* PP-18: a seamless mirror (mirror.js) covers the screen; stop drawing styles/QR under it. */
+  function mirrorOn() {
+    return !!(window.PartySyncMirror && window.PartySyncMirror.active());
+  }
+
   function render() {
-    var video = isVideoPlaying();
+    var video = isVideoPlaying() || mirrorOn();
     var show = !video && state.style !== "none";
     root.classList.toggle("on", show);
     var qrOn = !video && !!(state.qr && state.qr.image);
@@ -230,7 +235,8 @@
     state.np = msg.nowPlaying || null;
     render();
     var video = isVideoPlaying();
-    return { screensVersion: VERSION, style: state.style, lite: state.lite, video: video, qr: !!(state.qr && !video), diag: diag() };
+    var m = window.PartySyncMirror ? window.PartySyncMirror.status() : null;
+    return { screensVersion: VERSION, style: state.style, lite: state.lite, video: video, qr: !!(state.qr && !video && !mirrorOn()), mirror: m ? m.mirrorState + "/" + m.mirrorPath : "none", diag: diag() };
   }
 
   build();
