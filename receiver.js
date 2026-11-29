@@ -3,10 +3,13 @@
  * instant it leaves the speaker (currentTime − outputLatency, stamped with the synced clock).
  * The Mac hold loop corrects; clock messages with adjust=false do not also seek the player.
  * pp10: the screenAck names this file's version (it used to carry screens.js's) and carries
- * screens.js's diag; a second ack follows 2.5 s later, after the framework's overlay has settled. */
+ * screens.js's diag; a second ack follows 2.5 s later, after the framework's overlay has settled.
+ * pp11 (PP-18): the `screen` message may carry `mirror`, drawn by mirror.js in its own muted
+ * <video> (#ps-mirror-video) over the live WAV session; `mirrorFrame` feeds its JPEG fallback.
+ * The sync loop must only ever touch the CAF media element, never the mirror's video. */
 (function () {
   const NAMESPACE = "urn:x-cast:com.partysync.sync";
-  const VERSION = "pp10-2026-11-28a";
+  const VERSION = "pp11-2026-11-28a";
   const DEADBAND = 0.025;
   const SEEK_THRESHOLD = 0.150;
   const MIN_RATE = 0.97;
@@ -39,7 +42,8 @@
   }
 
   function videoEl() {
-    return document.querySelector("video");
+    // The CAF media element only. mirror.js's #ps-mirror-video must never be seeked/rated/read.
+    return document.querySelector("video:not(#ps-mirror-video)");
   }
 
   function playheadSec() {
@@ -162,9 +166,18 @@
     if (type === "clock") {
       noteClock(msg, event.senderId);
     }
+    if (type === "mirrorFrame") {
+      if (window.PartySyncMirror) window.PartySyncMirror.frame(msg);
+      return;
+    }
     if (type === "screen" && window.PartySyncScreens) {
-      var shown = window.PartySyncScreens.update(msg);
       var sender = event.senderId;
+      if (window.PartySyncMirror) {
+        try {
+          window.PartySyncMirror.update(msg.mirror, function (body) { context.sendCustomMessage(NAMESPACE, sender, body); });
+        } catch (e) {}
+      }
+      var shown = window.PartySyncScreens.update(msg);
       context.sendCustomMessage(NAMESPACE, sender, Object.assign({ type: "screenAck", version: VERSION }, shown));
       setTimeout(function () {
         try {
