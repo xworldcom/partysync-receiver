@@ -12,13 +12,13 @@
  * No `mirror` field (older Macs, mirror off) = this file does nothing. */
 (function () {
   "use strict";
-  var VERSION = "pp11-2026-11-28b";
+  var VERSION = "pp11-2026-11-28c";
   var HLS_SRC = "vendor/hls.light.min.js?v=1.7.4";
   var START_TIMEOUT_MS = 12000;
   var STALL_MS = 15000;
   var cur = null, state = "off", path = "none", send = null;
   var layer, video, img, hls = null, hlsPromise = null, startTimer = 0, stallTimer = 0;
-  var lastSeq = 0, lastTime = -1, lastProgressAt = 0, recovered = false, frames = 0;
+  var lastSeq = 0, lastTime = -1, lastProgressAt = 0, recovered = false, frames = 0, playErr = "";
 
   function css() {
     var s = document.createElement("style");
@@ -44,6 +44,9 @@
     video.addEventListener("playing", function () {
       if (cur && path !== "jpeg") { clearTimeout(startTimer); setState("playing", path); }
     });
+    // Chrome will not start a <video> while the page is hidden; retry when data or visibility arrives.
+    video.addEventListener("canplay", tryPlay);
+    document.addEventListener("visibilitychange", function () { if (!document.hidden) tryPlay(); });
   }
 
   /* What the mirror layer is really drawing, for the Mac log (strings/numbers only). */
@@ -54,7 +57,8 @@
       var q = video.getVideoPlaybackQuality ? video.getVideoPlaybackQuality() : null;
       s = "t=" + video.currentTime.toFixed(1) + " " + video.videoWidth + "x" + video.videoHeight +
         (q ? " decoded=" + q.totalVideoFrames + " dropped=" + q.droppedVideoFrames : "") +
-        " paused=" + video.paused + " muted=" + video.muted;
+        " paused=" + video.paused + " muted=" + video.muted + " vis=" + document.visibilityState +
+        (playErr ? " playErr=" + playErr : "");
       if (hls && hls.latency != null && isFinite(hls.latency)) s += " latency=" + hls.latency.toFixed(1);
     } catch (e) { s = "err " + e; }
     return s;
@@ -77,6 +81,14 @@
     layer.classList.toggle("on", on);
     document.body.classList.toggle("ps-mirror", on);
     if (window.PartySyncScreens) { try { window.PartySyncScreens.render(); } catch (e) {} }
+  }
+
+  function tryPlay() {
+    if (!cur || path === "jpeg" || path === "none" || !video.paused) return;
+    try {
+      var p = video.play();
+      if (p && p.catch) p.catch(function (e) { playErr = (e && e.name) || "rejected"; });
+    } catch (e) { playErr = e.name || "threw"; }
   }
 
   function stopVideo() {
@@ -151,7 +163,7 @@
         return;
       }
       ack();
-      var p = video.play(); if (p && p.catch) p.catch(function () {});
+      tryPlay();
       watchStall();
     }, function (err) {
       if (cur === want) startJpeg("hls.js " + (err && err.message || "failed"));
@@ -168,12 +180,16 @@
   /** `mirror` field of a `screen` message (undefined = no mirror). */
   function update(m, sender) {
     send = sender || send;
-    var next = m && typeof m.url === "string" && typeof m.id === "string" ? { id: m.id, url: m.url, mode: m.mode === "jpeg" ? "jpeg" : "hls" } : null;
+    var next = m && typeof m.url === "string" && typeof m.id === "string"
+      ? { id: m.id, url: m.url, mode: m.mode === "jpeg" ? "jpeg" : "hls", ready: m.ready !== false } : null;
     if (!next) { if (cur) teardown(); return status(); }
-    if (cur && cur.id === next.id && cur.url === next.url && cur.mode === next.mode) { ack(); return status(); }
+    if (cur && cur.id === next.id && cur.url === next.url && cur.mode === next.mode && cur.ready === next.ready) { ack(); return status(); }
     if (cur) { stopVideo(); img.style.display = "none"; }
-    cur = next; frames = 0; state = "off"; path = "none";
+    cur = next; frames = 0; state = "off"; path = "none"; playErr = "";
+    // Cover the screen at once (black) even before the picture is loadable, so a Nest Hub never
+    // drops to the stock player (which hides this page) between "mirror on" and the first frame.
     show(true);
+    if (!cur.ready) { setState("loading", "none", "starting"); return status(); }
     if (cur.mode === "jpeg") startJpeg("mac asked for jpeg"); else startVideo();
     return status();
   }
