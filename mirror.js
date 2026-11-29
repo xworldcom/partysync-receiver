@@ -12,7 +12,7 @@
  * No `mirror` field (older Macs, mirror off) = this file does nothing. */
 (function () {
   "use strict";
-  var VERSION = "pp11-2026-11-28c";
+  var VERSION = "pp11-2026-11-28d";
   var HLS_SRC = "vendor/hls.light.min.js?v=1.7.4";
   var START_TIMEOUT_MS = 12000;
   var STALL_MS = 15000;
@@ -46,7 +46,12 @@
     });
     // Chrome will not start a <video> while the page is hidden; retry when data or visibility arrives.
     video.addEventListener("canplay", tryPlay);
-    document.addEventListener("visibilitychange", function () { if (!document.hidden) tryPlay(); });
+    document.addEventListener("visibilitychange", function () {
+      if (!document.hidden) { tryPlay(); return; }
+      // Nest Hub: a second <video> made the page hidden and it never played (PP-18 live test).
+      // Never leave a screen dark: drop to JPEG frames, which kept the Hub page visible.
+      if (cur && cur.ready && path !== "jpeg" && path !== "none") startJpeg("page hidden after video start");
+    });
   }
 
   /* What the mirror layer is really drawing, for the Mac log (strings/numbers only). */
