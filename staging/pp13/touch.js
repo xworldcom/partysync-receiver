@@ -10,21 +10,29 @@
  * So pp13 never shows the framework's touch layer and never hands it media items. "Up next" is our own
  * panel: beside the album art on Now playing, and slid in over any other style or the mirror on a tap.
  * Raw touches do reach the page on the Hub (pointerdown/touchstart/mousedown at 13:42:01 on Basement).
- * Scrolling is our own drag handling; a tap on a row sends queuePick to the Mac (it presses Next n times).
+ * Scrolling is our own drag handling; a tap on a row sends queuePick to the Mac, which adds the song to Spotify's
+ * queue so it plays NEXT (pp13b, Kevin 2:21 PM: no instant skip — with the house delay a skip looked like nothing
+ * happened). The tapped song jumps to the top with a "Playing next" badge at once; the Mac confirms it with
+ * `queue.playNext` (else the mark is dropped after CONFIRM_MS). Panel sits LEFT of the album art; no hint text.
  * Every tap is reported once per wake so delivery stays visible in the Mac log. */
 (function () {
-  var VERSION = "pp13-2026-11-29a";
+  var VERSION = "pp13-2026-11-29b";
   var PEEK_MS = 15000;
-  var MAX_ROWS = 10;           // the Mac presses Next at most 10 times (QueuePick.maxSkips)
+  var MAX_ROWS = 20;           // what the Mac sends (SpotifyQueue.maxItems)
+  var CONFIRM_MS = 10000;      // optimistic "Playing next" mark without the Mac's confirmation
   var TAP_SLOP = 12;           // px of finger travel that still counts as a tap
-  var PICK_LOCK_MS = 4000;
+  var PICK_LOCK_MS = 1000;
+  var PREFIX = "partysync:queue:";
   var send = null;
   var items = [];
   var current = "";
+  var confirmed = "";          // queue.playNext from the Mac (Spotify accepted it, not yet playing)
+  var pending = null;          // { uri, item, at } — tapped here, waiting for the Mac to confirm
+  var confirmTimer = 0;
   var lastSig = "";
   var peekTimer = 0;
   var pickedAt = 0;
-  var panel, head, list, note;
+  var panel, head, list;
   var drag = null;
 
   function ctx() { return cast.framework.CastReceiverContext.getInstance(); }
@@ -41,25 +49,24 @@
        * party stream. The default player stays visible (style "none") but takes no touches. */
       "body.ps-touch touch-controls{display:none !important}",
       "body.ps-touch cast-media-player{pointer-events:none !important}",
-      "#ps-upnext{position:fixed;top:4vmin;right:4vmin;bottom:4vmin;width:36vw;z-index:2147483004;display:none;flex-direction:column;" +
+      "#ps-upnext{position:fixed;top:4vmin;left:4vmin;bottom:4vmin;width:36vw;z-index:2147483004;display:none;flex-direction:column;" +
         "background:rgba(12,12,16,.82);border-radius:2.4vmin;color:#fff;font-family:'Google Sans',Roboto,Helvetica,Arial,sans-serif;" +
         "box-shadow:0 1vmin 5vmin rgba(0,0,0,.5);overflow:hidden;pointer-events:auto;touch-action:none;user-select:none;-webkit-user-select:none}",
       "#ps-upnext.on{display:flex}",
-      "body.ps-qr-on #ps-upnext{bottom:calc(4vmin + 34vmin)}",
       "#ps-upnext .h{flex:none;padding:2.2vmin 3vmin 1.2vmin;font-size:3.4vmin;font-weight:700;letter-spacing:.02em}",
       "#ps-upnext .h small{display:block;font-size:2.4vmin;font-weight:400;opacity:.65;margin-top:.4vmin;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}",
       "#ps-upnext .l{flex:1;overflow:hidden;position:relative}",
       "#ps-upnext .rows{position:absolute;left:0;right:0;top:0;will-change:transform}",
       "#ps-upnext .r{display:flex;align-items:center;gap:2vmin;padding:1.3vmin 3vmin;min-height:9vmin;box-sizing:border-box}",
       "#ps-upnext .r.hit{background:rgba(255,255,255,.18)}",
-      "#ps-upnext .r.picked{background:rgba(0,194,255,.35)}",
+      "#ps-upnext .r.next{background:rgba(0,194,255,.28)}",
+      "#ps-upnext .b{display:inline-block;margin-bottom:.5vmin;padding:.2vmin 1.2vmin;border-radius:1vmin;background:#00c2ff;color:#001a24;font-size:2vmin;font-weight:700;letter-spacing:.03em;text-transform:uppercase}",
       "#ps-upnext .i{flex:none;width:7.5vmin;height:7.5vmin;border-radius:1vmin;background:#333 center/cover}",
       "#ps-upnext .tx{min-width:0;flex:1}",
       "#ps-upnext .t{font-size:2.9vmin;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}",
       "#ps-upnext .a{font-size:2.4vmin;opacity:.7;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}",
-      "#ps-upnext .n{flex:none;padding:1vmin 3vmin 1.6vmin;font-size:2.3vmin;opacity:.75;min-height:2.6vmin}",
-      /* Now playing with a queue: art + title move left so the list sits beside the album art. */
-      "body.ps-upnext-dock #ps-np{padding-right:calc(36vw + 8vmin);gap:4vw}",
+      /* Now playing with a queue: art + title move right so the list sits LEFT of the album art. */
+      "body.ps-upnext-dock #ps-np{padding-left:calc(36vw + 8vmin);padding-right:4vw;gap:4vw}",
       "body.ps-upnext-dock #ps-np .txt{max-width:28vw}"
     ].join("\n");
     document.head.appendChild(s);
@@ -73,7 +80,6 @@
     head = el("div", "h", panel);
     var l = el("div", "l", panel);
     list = el("div", "rows", l);
-    note = el("div", "n", panel);
     panel.addEventListener("pointerdown", down, { passive: true });
     panel.addEventListener("touchstart", down, { passive: true });
     window.addEventListener("pointermove", move, { passive: true });
@@ -103,26 +109,48 @@
     var show = touch && items.length > 0 && (dock || peeking());
     document.body.classList.toggle("ps-upnext-dock", dock);
     panel.classList.toggle("on", show);
-    var qr = document.getElementById("ps-qr");
-    document.body.classList.toggle("ps-qr-on", !!(qr && qr.classList.contains("on")));
   }
 
-  function draw() {
+  function uriOf(entity) {
+    var e = String(entity || "");
+    if (e.indexOf(PREFIX) !== 0) return "";
+    var rest = e.slice(PREFIX.length), c = rest.indexOf(":");
+    return c < 0 ? "" : rest.slice(c + 1);
+  }
+
+  /* The song set to play next: tapped here (until confirmed or CONFIRM_MS) or confirmed by the Mac. */
+  function markUri() { return pending ? pending.uri : confirmed; }
+
+  /* Rows: the marked song first with its badge, then the rest without it (Spotify also lists its original slot). */
+  function rows() {
+    var mark = markUri();
+    if (!mark) return items.map(function (it) { return { it: it, next: false }; });
+    var marked = null, rest = [];
+    items.forEach(function (it) { if (uriOf(it.entity) === mark) { if (!marked) marked = it; } else rest.push(it); });
+    if (!marked && pending && pending.uri === mark) marked = pending.item;
+    var out = rest.map(function (it) { return { it: it, next: false }; });
+    if (marked) out.unshift({ it: marked, next: true });
+    return out;
+  }
+
+  function draw(keepScroll) {
     head.innerHTML = "";
     head.appendChild(document.createTextNode("Up next"));
     if (current) { var sm = document.createElement("small"); sm.textContent = "Now: " + current; head.appendChild(sm); }
     list.innerHTML = "";
-    items.forEach(function (it, i) {
-      var r = el("div", "r", list);
-      r.setAttribute("data-i", String(i));
-      var im = el("div", "i", r);
+    rows().forEach(function (r) {
+      var it = r.it;
+      var row = el("div", r.next ? "r next" : "r", list);
+      row.setAttribute("data-uri", uriOf(it.entity));
+      row.setAttribute("data-entity", String(it.entity || ""));
+      var im = el("div", "i", row);
       if (it.art && String(it.art).indexOf("https://") === 0) im.style.backgroundImage = "url(\"" + String(it.art).replace(/"/g, "") + "\")";
-      var tx = el("div", "tx", r);
+      var tx = el("div", "tx", row);
+      if (r.next) el("div", "b", tx).textContent = "Playing next";
       el("div", "t", tx).textContent = String(it.title || "");
       el("div", "a", tx).textContent = String(it.artist || "");
     });
-    note.textContent = "Tap a song to play it next";
-    setScroll(0);
+    setScroll(keepScroll ? scrollY : 0);
   }
 
   // ---- our own drag-to-scroll + tap (no reliance on native scrolling on the Hub)
@@ -154,27 +182,31 @@
     if (ev.type === "pointerup" && drag.kind === "touch") return;
     var d = drag; drag = null;
     if (d.row) d.row.classList.remove("hit");
-    if (!d.moved && d.row) pick(Number(d.row.getAttribute("data-i")), d.row);
+    if (!d.moved && d.row) pick(d.row);
     holdPeek();
   }
   function cancel() { if (drag && drag.row) drag.row.classList.remove("hit"); drag = null; }
 
-  function pick(i, row) {
-    var it = items[i];
-    if (!it || !it.entity) return;
+  function itemFor(entity) {
+    for (var k = 0; k < items.length; k++) if (items[k].entity === entity) return items[k];
+    return null;
+  }
+
+  function pick(row) {
+    var entity = row.getAttribute("data-entity"), uri = row.getAttribute("data-uri");
+    var it = itemFor(entity) || (pending && pending.uri === uri ? pending.item : null);
+    if (!it || !uri) return;
+    if (uri === markUri()) return;                       // already playing next: a second tap does nothing
     var now = Date.now();
-    if (now - pickedAt < PICK_LOCK_MS) return;
+    if (now - pickedAt < PICK_LOCK_MS) return;           // finger bounce / double tap on another row
     pickedAt = now;
-    row.classList.add("picked");
-    note.textContent = "Skipping to \u201c" + String(it.title || "") + "\u201d\u2026";
-    report({ type: "queuePick", version: VERSION, entity: String(it.entity), index: i, title: String(it.title || "") });
-    // A new queue from the Mac redraws the list; if none comes (Spotify refused), clear the mark.
-    var sigAtPick = lastSig;
-    setTimeout(function () {
-      if (lastSig !== sigAtPick) return;
-      row.classList.remove("picked");
-      note.textContent = "Tap a song to play it next";
-    }, 8000);
+    pending = { uri: uri, item: it, at: now };
+    clearTimeout(confirmTimer);
+    confirmTimer = setTimeout(function () {             // the Mac never confirmed (Spotify refused, offline…)
+      if (pending && pending.uri === uri && confirmed !== uri) { pending = null; draw(false); }
+    }, CONFIRM_MS);
+    draw(false);                                         // instant: song jumps to the top with "Playing next"
+    report({ type: "queuePick", version: VERSION, entity: String(it.entity), title: String(it.title || "") });
   }
 
   // ---- tap anywhere: show the panel for a while (never touches playback)
@@ -207,14 +239,16 @@
     if (!touchSupported()) return { touch: false };
     var next = q && q.items && q.items.length ? q.items.slice(0, MAX_ROWS) : [];
     var cur = q && typeof q.current === "string" ? q.current : "";
-    var sig = next.map(function (i) { return i.entity; }).join("|") + "#" + cur;
+    var conf = q && typeof q.playNext === "string" ? q.playNext : "";
+    var sig = next.map(function (i) { return i.entity; }).join("|") + "#" + cur + "#" + conf;
     if (sig !== lastSig) {
-      lastSig = sig; items = next; current = cur;
-      pickedAt = 0;
-      draw();
+      lastSig = sig; items = next; current = cur; confirmed = conf;
+      if (pending && conf === pending.uri) { pending = null; clearTimeout(confirmTimer); }
+      draw(true);
     }
     render();
-    return { touch: true, queue: items.length, panel: panel.classList.contains("on") ? (docked() ? "docked" : "peek") : "hidden", own: true };
+    return { touch: true, queue: items.length, playNext: markUri() ? true : false,
+             panel: panel.classList.contains("on") ? (docked() ? "docked" : "peek") : "hidden", own: true };
   }
 
   /* The framework's carousel is never used: clear any left behind. */
