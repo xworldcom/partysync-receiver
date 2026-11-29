@@ -16,7 +16,7 @@
  * `queue.playNext` (else the mark is dropped after CONFIRM_MS). Panel sits LEFT of the album art; no hint text.
  * Every tap is reported once per wake so delivery stays visible in the Mac log. */
 (function () {
-  var VERSION = "pp13-2026-11-29c";
+  var VERSION = "pp13-2026-11-29d";
   var PEEK_MS = 15000;
   var MAX_ROWS = 20;           // what the Mac sends (SpotifyQueue.maxItems)
   var CONFIRM_MS = 10000;      // optimistic "Playing next" mark without the Mac's confirmation
@@ -26,9 +26,8 @@
   var send = null;
   var items = [];
   var current = "";
-  var confirmed = "";          // queue.playNext from the Mac (Spotify accepted it, not yet playing)
-  var pending = null;          // { uri, item, at } — tapped here, waiting for the Mac to confirm
-  var confirmTimer = 0;
+  var picked = [];             // queue.picked from the Mac: screen picks Spotify still has waiting, in play order
+  var pendings = [];           // [{ uri, item, at }] — tapped here, in tap order, waiting for the Mac to confirm
   var lastSig = "";
   var peekTimer = 0;
   var pickedAt = 0;
@@ -60,6 +59,8 @@
       "#ps-upnext .r{display:flex;align-items:center;gap:2vmin;padding:1.3vmin 3vmin;min-height:9vmin;box-sizing:border-box}",
       "#ps-upnext .r.hit{background:rgba(255,255,255,.18)}",
       "#ps-upnext .r.next{background:rgba(0,194,255,.28)}",
+      "#ps-upnext .r.queued{background:rgba(0,194,255,.12)}",
+      "#ps-upnext .b.q{background:rgba(0,194,255,.55)}",
       "#ps-upnext .b{display:inline-block;margin-bottom:.5vmin;padding:.2vmin 1.2vmin;border-radius:1vmin;background:#00c2ff;color:#001a24;font-size:2vmin;font-weight:700;letter-spacing:.03em;text-transform:uppercase}",
       "#ps-upnext .i{flex:none;width:7.5vmin;height:7.5vmin;border-radius:1vmin;background:#333 center/cover}",
       "#ps-upnext .tx{min-width:0;flex:1}",
@@ -118,19 +119,26 @@
     return c < 0 ? "" : rest.slice(c + 1);
   }
 
-  /* The song set to play next: tapped here (until confirmed or CONFIRM_MS) or confirmed by the Mac. */
-  function markUri() { return pending ? pending.uri : confirmed; }
+  /* pp13d: a song is "queued" if the Mac reports Spotify has it waiting, or it was just tapped here. */
+  function isQueued(uri) { return !!uri && (picked.indexOf(uri) >= 0 || !!pendingFor(uri)); }
+  function pendingFor(uri) { for (var k = 0; k < pendings.length; k++) if (pendings[k].uri === uri) return pendings[k]; return null; }
 
-  /* Rows: the marked song first with its badge, then the rest without it (Spotify also lists its original slot). */
+  /* Rows in Spotify's real order (it lists hand-queued songs first, in tap order). Each queued song
+   * appears once; a fresh tap Spotify hasn't listed yet sits right after the other picks. The top row is
+   * "Playing next" only when it is one of ours; the other picks say "Queued" (pp13d, Kevin 3:14 PM: the
+   * list must move up as songs play, and the mark must be on the song that really plays next). */
   function rows() {
-    var mark = markUri();
-    if (!mark) return items.map(function (it) { return { it: it, next: false }; });
-    var marked = null, rest = [];
-    items.forEach(function (it) { if (uriOf(it.entity) === mark) { if (!marked) marked = it; } else rest.push(it); });
-    if (!marked && pending && pending.uri === mark) marked = pending.item;
-    var out = rest.map(function (it) { return { it: it, next: false }; });
-    if (marked) out.unshift({ it: marked, next: true });
-    return out;
+    var seen = {}, out = [], lastPick = -1;
+    var waiting = pendings.filter(function (w) { return picked.indexOf(w.uri) < 0; });
+    var wait = {}; waiting.forEach(function (w) { wait[w.uri] = true; });
+    items.forEach(function (it) {
+      var u = uriOf(it.entity);
+      if (wait[u]) return;
+      if (isQueued(u)) { if (seen[u]) return; seen[u] = true; out.push({ it: it, q: true }); lastPick = out.length - 1; }
+      else out.push({ it: it, q: false });
+    });
+    out.splice.apply(out, [lastPick + 1, 0].concat(waiting.map(function (w) { return { it: w.item, q: true }; })));
+    return out.map(function (r, i) { return { it: r.it, next: r.q && i === 0, queued: r.q && i > 0 }; });
   }
 
   function draw(keepScroll) {
@@ -140,13 +148,14 @@
     list.innerHTML = "";
     rows().forEach(function (r) {
       var it = r.it;
-      var row = el("div", r.next ? "r next" : "r", list);
+      var row = el("div", r.next ? "r next" : r.queued ? "r queued" : "r", list);
       row.setAttribute("data-uri", uriOf(it.entity));
       row.setAttribute("data-entity", String(it.entity || ""));
       var im = el("div", "i", row);
       if (it.art && String(it.art).indexOf("https://") === 0) im.style.backgroundImage = "url(\"" + String(it.art).replace(/"/g, "") + "\")";
       var tx = el("div", "tx", row);
       if (r.next) el("div", "b", tx).textContent = "Playing next";
+      else if (r.queued) el("div", "b q", tx).textContent = "Queued";
       el("div", "t", tx).textContent = String(it.title || "");
       el("div", "a", tx).textContent = String(it.artist || "");
     });
@@ -194,18 +203,19 @@
 
   function pick(row) {
     var entity = row.getAttribute("data-entity"), uri = row.getAttribute("data-uri");
-    var it = itemFor(entity) || (pending && pending.uri === uri ? pending.item : null);
+    var it = itemFor(entity) || (pendingFor(uri) ? pendingFor(uri).item : null);
     if (!it || !uri) return;
-    if (uri === markUri()) return;                       // already playing next: a second tap does nothing
+    if (isQueued(uri)) return;                           // already queued: a second tap does nothing
     var now = Date.now();
     if (now - pickedAt < PICK_LOCK_MS) return;           // finger bounce / double tap on another row
     pickedAt = now;
-    pending = { uri: uri, item: it, at: now };
-    clearTimeout(confirmTimer);
-    confirmTimer = setTimeout(function () {             // the Mac never confirmed (Spotify refused, offline…)
-      if (pending && pending.uri === uri && confirmed !== uri) { pending = null; draw(false); }
+    var w = { uri: uri, item: it, at: now };
+    pendings.push(w);
+    setTimeout(function () {                             // the Mac never confirmed (Spotify refused, offline…)
+      var k = pendings.indexOf(w);
+      if (k >= 0) { pendings.splice(k, 1); draw(true); }
     }, CONFIRM_MS);
-    draw(false);                                         // instant: song jumps to the top with "Playing next"
+    draw(false);                                         // instant: song moves up (after earlier picks) with its badge
     report({ type: "queuePick", version: VERSION, entity: String(it.entity), title: String(it.title || "") });
   }
 
@@ -239,15 +249,16 @@
     if (!touchSupported()) return { touch: false };
     var next = q && q.items && q.items.length ? q.items.slice(0, MAX_ROWS) : [];
     var cur = q && typeof q.current === "string" ? q.current : "";
-    var conf = q && typeof q.playNext === "string" ? q.playNext : "";
-    var sig = next.map(function (i) { return i.entity; }).join("|") + "#" + cur + "#" + conf;
+    var pk = q && q.picked && q.picked.length ? q.picked.map(String)
+           : (q && typeof q.playNext === "string" && q.playNext ? [q.playNext] : []);   // older Mac builds
+    var sig = next.map(function (i) { return i.entity; }).join("|") + "#" + cur + "#" + pk.join("|");
     if (sig !== lastSig) {
-      lastSig = sig; items = next; current = cur; confirmed = conf;
-      if (pending && conf === pending.uri) { pending = null; clearTimeout(confirmTimer); }
+      lastSig = sig; items = next; current = cur; picked = pk;
+      pendings = pendings.filter(function (w) { return picked.indexOf(w.uri) < 0; });
       draw(true);
     }
     render();
-    return { touch: true, queue: items.length, playNext: markUri() ? true : false,
+    return { touch: true, queue: items.length, playNext: (picked.length > 0 || pendings.length > 0), picked: picked.length,
              panel: panel.classList.contains("on") ? (docked() ? "docked" : "peek") : "hidden", own: true };
   }
 
