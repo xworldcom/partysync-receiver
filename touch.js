@@ -16,7 +16,7 @@
  * `queue.playNext` (else the mark is dropped after CONFIRM_MS). Panel sits LEFT of the album art; no hint text.
  * Every tap is reported once per wake so delivery stays visible in the Mac log. */
 (function () {
-  var VERSION = "pp13-2026-11-29d";
+  var VERSION = "pp13-2026-11-29e";
   var PEEK_MS = 15000;
   var MAX_ROWS = 20;           // what the Mac sends (SpotifyQueue.maxItems)
   var CONFIRM_MS = 10000;      // optimistic "Playing next" mark without the Mac's confirmation
@@ -27,6 +27,7 @@
   var items = [];
   var current = "";
   var picked = [];             // queue.picked from the Mac: screen picks Spotify still has waiting, in play order
+  var macPending = [];         // queue.pending from the Mac (pp13e): sent to Spotify, not in its snapshot yet
   var pendings = [];           // [{ uri, item, at }] — tapped here, in tap order, waiting for the Mac to confirm
   var lastSig = "";
   var peekTimer = 0;
@@ -120,7 +121,7 @@
   }
 
   /* pp13d: a song is "queued" if the Mac reports Spotify has it waiting, or it was just tapped here. */
-  function isQueued(uri) { return !!uri && (picked.indexOf(uri) >= 0 || !!pendingFor(uri)); }
+  function isQueued(uri) { return !!uri && (picked.indexOf(uri) >= 0 || macPending.indexOf(uri) >= 0 || !!pendingFor(uri)); }
   function pendingFor(uri) { for (var k = 0; k < pendings.length; k++) if (pendings[k].uri === uri) return pendings[k]; return null; }
 
   /* Rows in Spotify's real order (it lists hand-queued songs first, in tap order). Each queued song
@@ -129,8 +130,19 @@
    * list must move up as songs play, and the mark must be on the song that really plays next). */
   function rows() {
     var seen = {}, out = [], lastPick = -1;
-    var waiting = pendings.filter(function (w) { return picked.indexOf(w.uri) < 0; });
-    var wait = {}; waiting.forEach(function (w) { wait[w.uri] = true; });
+    /* pp13e (Kevin 3:51 PM: a tapped song flicked back to its old spot for a moment): a pick Spotify's
+     * snapshot doesn't show yet — tapped here or reported pending by the Mac — stays after the confirmed
+     * picks and its old spot is hidden, until the Mac confirms it. A lagging snapshot never moves it back. */
+    var waiting = [], wait = {};
+    function addWait(uri, item) {
+      if (!uri || wait[uri] || picked.indexOf(uri) >= 0) return;
+      if (!item) { for (var k = 0; k < items.length; k++) if (uriOf(items[k].entity) === uri) { item = items[k]; break; } }
+      if (!item && pendingFor(uri)) item = pendingFor(uri).item;
+      if (!item) return;
+      wait[uri] = true; waiting.push({ uri: uri, item: item });
+    }
+    macPending.forEach(function (u) { addWait(u, null); });          // Mac's order = tap order
+    pendings.forEach(function (w) { addWait(w.uri, w.item); });       // taps the Mac hasn't echoed yet (newest)
     items.forEach(function (it) {
       var u = uriOf(it.entity);
       if (wait[u]) return;
@@ -251,14 +263,15 @@
     var cur = q && typeof q.current === "string" ? q.current : "";
     var pk = q && q.picked && q.picked.length ? q.picked.map(String)
            : (q && typeof q.playNext === "string" && q.playNext ? [q.playNext] : []);   // older Mac builds
-    var sig = next.map(function (i) { return i.entity; }).join("|") + "#" + cur + "#" + pk.join("|");
+    var pend = q && q.pending && q.pending.length ? q.pending.map(String) : [];
+    var sig = next.map(function (i) { return i.entity; }).join("|") + "#" + cur + "#" + pk.join("|") + "#" + pend.join("|");
     if (sig !== lastSig) {
-      lastSig = sig; items = next; current = cur; picked = pk;
+      lastSig = sig; items = next; current = cur; picked = pk; macPending = pend;
       pendings = pendings.filter(function (w) { return picked.indexOf(w.uri) < 0; });
       draw(true);
     }
     render();
-    return { touch: true, queue: items.length, playNext: (picked.length > 0 || pendings.length > 0), picked: picked.length,
+    return { touch: true, queue: items.length, playNext: (picked.length > 0 || pendings.length > 0 || macPending.length > 0), picked: picked.length, pending: macPending.length,
              panel: panel.classList.contains("on") ? (docked() ? "docked" : "peek") : "hidden", own: true };
   }
 
