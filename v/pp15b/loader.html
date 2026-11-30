@@ -1,0 +1,71 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>PartySync</title>
+  <style>
+    html, body { margin: 0; width: 100%; height: 100%; background: #000; overflow: hidden; }
+    cast-media-player { --splash-image: none; }
+  </style>
+  <script src="//www.gstatic.com/cast/sdk/libs/caf_receiver/v3/cast_receiver_framework.js"></script>
+</head>
+<body>
+  <cast-media-player></cast-media-player>
+  <script>
+/* Tiny unversioned loader. GitHub Pages caches this file for up to 10 minutes,
+ * so it must almost never change. The Mac sends {type:"boot", receiverVersion}
+ * on urn:x-cast:com.partysync.sync; we inject /v/<id>/ scripts. Missing boot
+ * after 8 s uses the baked default (pp13f). Do not navigate away from this
+ * registered URL — that can break CAF. */
+(function () {
+  var NS = "urn:x-cast:com.partysync.sync";
+  var DEFAULT = "pp13f";
+  var loaded = false;
+  var context = cast.framework.CastReceiverContext.getInstance();
+  window.PartySyncCastContext = context;
+
+  function known(id) {
+    return typeof id === "string" && /^pp[0-9][0-9a-z]*$/i.test(id) && id.length <= 16;
+  }
+
+  function loadVer(id) {
+    if (loaded) return;
+    var ver = known(id) ? id : DEFAULT;
+    loaded = true;
+    window.PARTYSYNC_RECEIVER_BASE = "v/" + ver + "/";
+    window.PartySyncCastStarted = true;
+    var files = ["screens.js", "mirror.js", "urlvideo.js", "touch.js", "receiver.js"];
+    function next(i) {
+      if (i >= files.length) return;
+      var s = document.createElement("script");
+      s.src = "v/" + ver + "/" + files[i];
+      s.onload = function () { next(i + 1); };
+      s.onerror = function () { next(i + 1); }; /* pp13f has no urlvideo.js */
+      document.body.appendChild(s);
+    }
+    next(0);
+  }
+
+  var options = new cast.framework.CastReceiverOptions();
+  options.playbackConfig = Object.assign(new cast.framework.PlaybackConfig(), {
+    autoPauseDuration: 0.3,
+    autoResumeDuration: 0.5,
+    autoResumeNumberOfSegments: 1
+  });
+  options.customNamespaces = {};
+  options.customNamespaces[NS] = cast.framework.system.MessageType.JSON;
+  options.maxInactivity = 3600;
+  options.disableIdleTimeout = true;
+  context.addCustomMessageListener(NS, function (e) {
+    var m = e && e.data;
+    if (!m) return;
+    var v = m.receiverVersion || (m.type === "boot" && m.version);
+    if (v) loadVer(v);
+  });
+  context.start(options);
+  setTimeout(function () { loadVer(DEFAULT); }, 8000);
+})();
+  </script>
+</body>
+</html>
