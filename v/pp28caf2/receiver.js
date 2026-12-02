@@ -1,0 +1,554 @@
+/* PartySync CAF Web Receiver. Clock math matches CastReceiverClock.swift and StreamSampleSync.swift.
+ * Version pp9-2026-11-27b: each report names a specific WAV sample and the world-clock
+ * instant it leaves the speaker (currentTime − outputLatency, stamped with the synced clock).
+ * The Mac hold loop corrects; clock messages with adjust=false do not also seek the player.
+ * pp10: the screenAck names this file's version (it used to carry screens.js's) and carries
+ * screens.js's diag; a second ack follows 2.5 s later, after the framework's overlay has settled.
+ * pp11 (PP-18): the `screen` message may carry `mirror`, drawn by mirror.js in its own muted
+ * <video> (#ps-mirror-video) over the live WAV session; `mirrorFrame` feeds its JPEG fallback.
+ * The sync loop must only ever touch the CAF media element, never the mirror's video.
+ * pp12 (PP-20): touch.js — Spotify "Up next" BrowseContent on touch screens, carousel taps go to the Mac
+ * (LOAD with entity partysync:queue:… is dropped), a tap wakes the framework controls over the visuals.
+ * pp13: the framework's touch controls and carousel are gone (they paused/replaced the party stream on the
+ * Basement Hub, Nov 29). touch.js draws "Up next" itself. While the party WAV plays, PAUSE / SEEK / media STOP /
+ * queue skips are refused here (the Mac never sends them for WAV; only LOAD, PLAY, GET_STATUS), and a
+ * PAUSED player is resumed at once and reported to the Mac as a `guard` message.
+ * pp28caf / pp28caf2: when config.combinedHlsMedia is set, the CAF player is
+ * the heard combined music+video stream. Per-device trims (acousticOffsetMs)
+ * plus house lead schedule that player from PROGRAM-DATE-TIME; the WAV clock
+ * loop must not seek it. A fatal media error reports combinedFallback once so
+ * the Mac can return this screen to WAV + muted overlay. With the flag off,
+ * behavior matches pp15i.
+ * pp28caf2: Shaka's default HLS seek range is 0-width, so a house-clock seek
+ * was rejected and the Theator snapped back to the live edge every ~4 s
+ * (currentTime 6.069 → 2.282 → 7.933). Open a 15 s availability window, seek
+ * through playerManager, and report errorMs / pictureErrorMs / fps / drops. */
+(function () {
+  const NAMESPACE = "urn:x-cast:com.partysync.sync";
+  const VERSION = "pp28caf2-2026-12-01";
+  const DEADBAND = 0.025;
+  const SEEK_THRESHOLD = 0.150;
+  const MIN_RATE = 0.97;
+  const MAX_RATE = 1.03;
+  const RATE_PER_SEC = 0.03 / 0.150;
+  const PLAYOUT_MS = 400;
+
+  const context = cast.framework.CastReceiverContext.getInstance();
+  const playerManager = context.getPlayerManager();
+
+  const playbackConfig = Object.assign(new cast.framework.PlaybackConfig(), {
+    autoPauseDuration: 0.3,
+    autoResumeDuration: 0.5,
+    autoResumeNumberOfSegments: 1,
+  });
+
+  let acousticOffsetSec = 0;
+  let combinedHlsMedia = false;
+  let houseLeadSecCfg = 0;
+  let lastCombinedSeekAt = 0;
+  let combinedFallbackSent = false;
+  const COMBINED_SEEK_BAND = 0.25;
+  const COMBINED_SEEK_COOLDOWN_MS = 4000;
+  let deviceName = "";
+  let ntpOffset = null;
+  let ntpRtt = null;
+  let lastSeq = 0;
+  let lastMediaAtT0 = 0;
+  let lastT0 = 0;
+  let lastSenderId;
+  let streamId = null;
+  let audioCtx;
+
+  function nowUnix() {
+    return Date.now() / 1000;
+  }
+
+  // Shared house clock for overlay picture (mirror.js / urlvideo.js).
+  // unixNow is Mac/house NTP time: device unix minus the measured offset.
+  window.PartySyncHouseClock = {
+    ready: function () { return ntpOffset != null; },
+    unixNow: function () { return nowUnix() - (ntpOffset || 0); }
+  };
+
+  function videoEl() {
+    // The CAF media element only. mirror.js's #ps-mirror-video must never be seeked/rated/read.
+    return document.querySelector("video:not(#ps-mirror-video):not(#ps-url-video)");
+  }
+
+  function playheadSec() {
+    const v = videoEl();
+    if (v && isFinite(v.currentTime)) return v.currentTime;
+    try {
+      const t = playerManager.getCurrentTimeSec();
+      if (typeof t === "number" && isFinite(t)) return t;
+    } catch (e) {}
+    return 0;
+  }
+
+  function setRate(rate) {
+    const r = Math.max(MIN_RATE, Math.min(MAX_RATE, rate));
+    const v = videoEl();
+    if (v) v.playbackRate = r;
+    return r;
+  }
+
+  function seekTo(t) {
+    const v = videoEl();
+    if (v) v.currentTime = Math.max(0, t);
+  }
+
+  function clamp(x, a, b) {
+    return Math.min(b, Math.max(a, x));
+  }
+
+  function ntpOffsetSec(t0, t1, t2, t3) {
+    return ((t1 - t0) + (t2 - t3)) / 2;
+  }
+
+  function targetMediaSec(mediaTimeAtT0, t0Mac, nowMac, acoustic) {
+    const elapsed = Math.max(0, nowMac - t0Mac);
+    return mediaTimeAtT0 + elapsed - Math.max(0, acoustic);
+  }
+
+  function correction(playhead, target) {
+    const err = playhead - target;
+    if (!isFinite(err)) return { action: "hold", rate: 1, error: 0 };
+    if (Math.abs(err) < DEADBAND) return { action: "hold", rate: 1, error: err };
+    if (Math.abs(err) >= SEEK_THRESHOLD) {
+      return { action: "seek", rate: 1, seek: Math.max(0, target), error: err };
+    }
+    const delta = clamp(err * RATE_PER_SEC, -0.03, 0.03);
+    return { action: "rate", rate: clamp(1 - delta, MIN_RATE, MAX_RATE), error: err };
+  }
+
+  function recordStream(msg) {
+    if (msg.streamId != null && isFinite(Number(msg.streamId))) {
+      streamId = Number(msg.streamId);
+    }
+  }
+
+  function sendPong(senderId, t0, t1, t2, extra) {
+    const body = Object.assign({
+      type: "pong",
+      seq: lastSeq,
+      t0: t0,
+      t1: t1,
+      t2: t2,
+      playhead: playheadSec(),
+      deviceName: deviceName,
+    }, extra || {});
+    context.sendCustomMessage(NAMESPACE, senderId, body);
+  }
+
+  function noteClock(msg, senderId) {
+    const t1 = nowUnix();
+    const t0 = Number(msg.t0);
+    if (!isFinite(t0)) return;
+    lastSeq = Number(msg.seq) || 0;
+    recordStream(msg);
+    if (typeof msg.ntpOffset === "number" && isFinite(msg.ntpOffset)) {
+      ntpOffset = msg.ntpOffset;
+    }
+    const t2 = nowUnix();
+    // Leave ntpOffset unset until the Mac echoes a measured offset.
+    // Defaulting to 0 made ntpReady true on the device wall clock.
+    // First pong still lets the Mac measure the offset; later pongs refine it.
+    sendPong(senderId, t0, t1, t2, { ntpReady: ntpOffset != null, combinedHls: combinedHlsMedia });
+    const mediaTime = Number(msg.mediaTime);
+    // Combined HLS is scheduled from PROGRAM-DATE-TIME + this room's trim.
+    // A WAV mediaTime would yank the CAF playhead off the house clock.
+    if (combinedHlsMedia || msg.adjust === false || !isFinite(mediaTime)) return;
+    lastMediaAtT0 = mediaTime;
+    lastT0 = t0;
+    const nowMac = t1 - (ntpOffset || 0);
+    const target = targetMediaSec(mediaTime, t0, nowMac, acousticOffsetSec);
+    const head = playheadSec();
+    const corr = correction(head, target);
+    let rate = 1;
+    if (corr.action === "seek") {
+      seekTo(corr.seek);
+      rate = setRate(1);
+    } else if (corr.action === "rate") {
+      rate = setRate(corr.rate);
+    } else {
+      rate = setRate(1);
+    }
+    sendPong(senderId, t0, t1, t2, { errorMs: corr.error * 1000, rate: rate });
+  }
+
+  function onMessage(event) {
+    if (event && event.senderId) lastSenderId = event.senderId;
+    const msg = event.data || {};
+    const type = msg.type;
+    if (type === "config") {
+      if (typeof msg.acousticOffsetMs === "number") {
+        acousticOffsetSec = Math.max(0, msg.acousticOffsetMs) / 1000;
+      }
+      if (typeof msg.houseLeadMs === "number" && isFinite(msg.houseLeadMs)) {
+        houseLeadSecCfg = Math.max(0, msg.houseLeadMs) / 1000;
+      }
+      if (typeof msg.combinedHlsMedia === "boolean") {
+        combinedHlsMedia = msg.combinedHlsMedia;
+        if (combinedHlsMedia) combinedFallbackSent = false;
+      }
+      if (typeof msg.deviceName === "string") deviceName = msg.deviceName;
+      recordStream(msg);
+      applyCombinedPlayer();
+      var hello = {
+        type: "hello",
+        deviceName: deviceName,
+        acousticOffsetMs: acousticOffsetSec * 1000,
+        houseLeadMs: houseLeadSecCfg * 1000,
+        combinedHlsMedia: combinedHlsMedia,
+        version: VERSION,
+      };
+      if (window.PartySyncUrlVideo) {
+        try { hello.videoCaps = window.PartySyncUrlVideo.caps(); } catch (e) {}
+      }
+      context.sendCustomMessage(NAMESPACE, event.senderId, hello);
+      return;
+    }
+    if (type === "clock") {
+      noteClock(msg, event.senderId);
+    }
+    if (type === "mirrorFrame") {
+      if (window.PartySyncMirror) window.PartySyncMirror.frame(msg);
+      return;
+    }
+    if (type === "screen" && window.PartySyncScreens) {
+      var sender = event.senderId;
+      if (window.PartySyncMirror) {
+        try {
+          var mirrorMsg = msg.mirror
+            ? Object.assign({}, msg.mirror, {
+                audioDelayMs: msg.audioDelayMs || 0,
+                houseLeadMs: msg.houseLeadMs || 0
+              })
+            : msg.mirror;
+          window.PartySyncMirror.update(mirrorMsg, function (body) { context.sendCustomMessage(NAMESPACE, sender, body); });
+        } catch (e) {}
+      }
+      if (window.PartySyncUrlVideo) {
+        try {
+          var urlMsg = msg.urlVideo
+            ? Object.assign({}, msg.urlVideo, {
+                audioDelayMs: msg.audioDelayMs || 0,
+                houseLeadMs: msg.houseLeadMs || 0
+              })
+            : msg.urlVideo;
+          window.PartySyncUrlVideo.update(urlMsg, function (body) { context.sendCustomMessage(NAMESPACE, sender, body); });
+        } catch (e) {}
+      }
+      var shown = window.PartySyncScreens.update(msg);
+      if (window.PartySyncUrlVideo) {
+        try { Object.assign(shown, window.PartySyncUrlVideo.status()); } catch (e) {}
+      }
+      if (window.PartySyncTouch) {
+        // Spotify "Up next" (touch screens only; pp13 draws it in our own panel; absent queue hides it).
+        try {
+          window.PartySyncTouch.setSender(function (body) { context.sendCustomMessage(NAMESPACE, sender, body); });
+          shown.touchUi = window.PartySyncTouch.update(msg.queue);
+        } catch (e) { shown.touchUi = { error: String(e) }; }
+      }
+      context.sendCustomMessage(NAMESPACE, sender, Object.assign({ type: "screenAck", version: VERSION }, shown));
+      setTimeout(function () {
+        try {
+          var later = window.PartySyncScreens.update(msg);
+          context.sendCustomMessage(NAMESPACE, sender, Object.assign({ type: "screenAck", version: VERSION, late: true }, later));
+        } catch (e) {}
+      }, 2500);
+    }
+  }
+
+  function applyCombinedPlaybackConfig(config) {
+    if (!config || !combinedHlsMedia) return config;
+    // 0.3 s autoPause starved 1080p60 after a seek (Theator BUFFERING every
+    // ~5 s). Combined audio is in this same stream, so a stall is a glitch.
+    config.autoPauseDuration = 1.0;
+    config.autoResumeDuration = 1.5;
+    config.autoResumeNumberOfSegments = 2;
+    // Sit-behind vs the playlist live edge. 2 s matches EXT-X-START and
+    // leaves encode lag so PDT lines up near the 3.5 s house lead.
+    var delay = 2.0;
+    var shaka = config.shakaConfig || {};
+    var manifest = shaka.manifest || {};
+    manifest.defaultPresentationDelay = delay;
+    // Shaka's default HLS seek range is 0-width: seeks to the house target
+    // were rejected and the playhead snapped back to the live edge.
+    manifest.availabilityWindowOverride = 15;
+    shaka.manifest = manifest;
+    config.shakaConfig = shaka;
+    return config;
+  }
+
+  playerManager.setMediaPlaybackInfoHandler((loadRequest, config) => {
+    config.autoPauseDuration = 0.3;
+    config.autoResumeDuration = 0.5;
+    config.autoResumeNumberOfSegments = 1;
+    applyCombinedPlaybackConfig(config);
+    return config;
+  });
+
+  function applyCombinedPlayer() {
+    var v = videoEl();
+    if (!v) return;
+    if (combinedHlsMedia) {
+      try { v.muted = false; v.defaultMuted = false; v.removeAttribute("muted"); } catch (e) {}
+      try { document.body.classList.remove("ps-mirror"); } catch (e) {}
+      if (window.PartySyncMirror) {
+        try { window.PartySyncMirror.update(null, function () {}); } catch (e) {}
+      }
+    }
+  }
+
+  function combinedFrameUnix(v) {
+    try {
+      if (v && typeof v.getStartDate === "function") {
+        var d = v.getStartDate();
+        if (d && !isNaN(d.getTime()) && d.getTime() > 0) return d.getTime() / 1000 + v.currentTime;
+      }
+    } catch (e) {}
+    return null;
+  }
+
+  var lastQualAt = 0;
+  var lastDecoded = 0;
+  var lastFps = 0;
+
+  function combinedQuality() {
+    var v = videoEl();
+    var q = null;
+    try { if (v && v.getVideoPlaybackQuality) q = v.getVideoPlaybackQuality(); } catch (e) {}
+    var now = Date.now();
+    var fps = lastFps;
+    var dropped = q ? q.droppedVideoFrames : null;
+    if (q && lastQualAt && now > lastQualAt) {
+      lastFps = fps = (q.totalVideoFrames - lastDecoded) / ((now - lastQualAt) / 1000);
+    }
+    if (q) { lastDecoded = q.totalVideoFrames; lastQualAt = now; }
+    return { fps: isFinite(fps) ? fps : null, dropped: dropped };
+  }
+
+  function reportCombinedSync(err, action) {
+    var q = combinedQuality();
+    var body = {
+      type: "combinedSync",
+      errorMs: err * 1000,
+      audioErrorMs: err * 1000,
+      pictureErrorMs: err * 1000,
+      action: action,
+      rate: 1
+    };
+    if (q.fps != null && isFinite(q.fps)) body.fps = q.fps;
+    if (q.dropped != null) body.droppedFrames = q.dropped;
+    tellMac(body);
+  }
+
+  function seekCombined(t) {
+    t = Math.max(0, t);
+    try {
+      if (playerManager && typeof playerManager.seek === "function") {
+        playerManager.seek(t);
+        return;
+      }
+    } catch (e) {}
+    seekTo(t);
+  }
+
+  function catchUpCombined() {
+    if (!combinedHlsMedia) return;
+    applyCombinedPlayer();
+    var v = videoEl();
+    var head = playheadSec();
+    if (!v || head < 1) return;
+    try { v.playbackRate = 1; } catch (e) {}
+    var fu = combinedFrameUnix(v);
+    var c = window.PartySyncHouseClock;
+    var hu = (c && c.ready && c.ready()) ? c.unixNow() : null;
+    var lead = houseLeadSecCfg;
+    var delay = acousticOffsetSec;
+    if (fu == null || hu == null || !isFinite(hu) || lead <= 0) {
+      reportCombinedSync(0, fu == null ? "no-pdt" : "no-clock");
+      return;
+    }
+    var err = fu - (hu - lead - delay);
+    if (!isFinite(err)) return;
+    if (Math.abs(err) < COMBINED_SEEK_BAND) {
+      reportCombinedSync(err, "hold");
+      return;
+    }
+    var now = Date.now();
+    if (now - lastCombinedSeekAt < COMBINED_SEEK_COOLDOWN_MS) {
+      reportCombinedSync(err, "cooldown");
+      return;
+    }
+    var t = Math.max(0, head - err);
+    var buffered = false;
+    try {
+      for (var i = 0; i < v.buffered.length; i++) {
+        if (t >= v.buffered.start(i) && t < v.buffered.end(i)) { buffered = true; break; }
+      }
+    } catch (e) { buffered = false; }
+    if (!buffered) {
+      reportCombinedSync(err, "unbuffered");
+      return;
+    }
+    try { seekCombined(t); lastCombinedSeekAt = now; reportCombinedSync(err, "seek"); } catch (e) {}
+  }
+
+  function reportCombinedFallback(reason) {
+    if (!combinedHlsMedia || combinedFallbackSent) return;
+    combinedFallbackSent = true;
+    tellMac({ type: "combinedFallback", reason: String(reason || "hls error") });
+  }
+
+  setInterval(function () { if (combinedHlsMedia) catchUpCombined(); }, 1000);
+
+  try {
+    playerManager.addEventListener(
+      cast.framework.events.EventType.ERROR,
+      function (ev) {
+        if (!combinedHlsMedia) return;
+        var d = ev && ev.detailedErrorCode != null ? ev.detailedErrorCode : "";
+        var r = (ev && ev.error && (ev.error.message || ev.error.reason)) || d || "player error";
+        reportCombinedFallback(r);
+      }
+    );
+  } catch (e) {}
+
+  // pp13: the party WAV must never be paused, sought, stopped or skipped by anything on the device (touch
+  // controls, a stray sender, a voice command). The Mac's WAV path only sends LOAD / PLAY / GET_STATUS.
+  // Video (VideoParty) still gets PAUSE/SEEK from the Mac, so this only applies while the WAV plays.
+  function partyWavPlaying() {
+    try {
+      const mi = playerManager.getMediaInformation();
+      return !!(mi && String(mi.contentType || "").toLowerCase() === "audio/wav");
+    } catch (e) { return false; }
+  }
+
+  function tellMac(body) {
+    const senders = (context.getSenders && context.getSenders()) || [];
+    const id = lastSenderId || (senders[0] && (senders[0].id || senders[0].senderId));
+    if (!id) return;
+    try { context.sendCustomMessage(NAMESPACE, id, Object.assign({ version: VERSION }, body)); } catch (e) {}
+  }
+
+  function refusal() {
+    try {
+      const m = cast.framework.messages;
+      const err = new m.ErrorData(m.ErrorType.INVALID_REQUEST);
+      if (m.ErrorReason && m.ErrorReason.NOT_SUPPORTED) err.reason = m.ErrorReason.NOT_SUPPORTED;
+      return err;
+    } catch (e) { return null; }
+  }
+
+  // pp13c: only types CAF's PlayerManager accepts. QUEUE_NEXT / QUEUE_PREV / QUEUE_SHUFFLE are in the
+  // MessageType enum but setMessageInterceptor throws "Unknown message type" for them, which aborted this
+  // script before context.start() → CAST_INIT_TIMEOUT on every device (pp13b, Nov 29 14:49). A failed
+  // guard must never stop the receiver from starting, so each one is isolated.
+  const GUARDED = ["PAUSE", "SEEK", "STOP", "SKIP_AD", "QUEUE_UPDATE", "QUEUE_INSERT", "QUEUE_REMOVE", "QUEUE_REORDER", "SET_PLAYBACK_RATE"];
+  GUARDED.forEach(function (name) {
+    const type = cast.framework.messages.MessageType[name];
+    if (!type) return;
+    try {
+      playerManager.setMessageInterceptor(type, function (req) {
+        if (!partyWavPlaying()) return req;
+        tellMac({ type: "guard", what: "refused " + name, sender: String((req && req.senderId) || "") });
+        return refusal();
+      });
+    } catch (e) {}
+  });
+
+  // Belt and braces: if the player still ends up PAUSED on the party WAV (a path that skips the message
+  // pipeline), resume it at once. Buffering is a different state and is left to the framework.
+  let resumedAt = 0;
+  setInterval(function () {
+    try {
+      if (!partyWavPlaying()) return;
+      const st = playerManager.getPlayerState && playerManager.getPlayerState();
+      if (st !== "PAUSED") return;
+      const now = Date.now();
+      if (now - resumedAt < 2000) return;
+      resumedAt = now;
+      playerManager.play();
+      tellMac({ type: "guard", what: "resumed a pause the Mac did not ask for" });
+    } catch (e) {}
+  }, 250);
+
+  context.addCustomMessageListener(NAMESPACE, onMessage);
+
+  function audioCaps() {
+    const caps = {
+      hasOutputLatency: false,
+      hasOutputTimestamp: false,
+      outputLatency: null,
+      contextTime: null,
+      performanceTime: null,
+    };
+    try {
+      if (!audioCtx) {
+        const AC = window.AudioContext || window.webkitAudioContext;
+        if (AC) audioCtx = new AC();
+      }
+      if (audioCtx) {
+        if (typeof audioCtx.outputLatency === "number" && isFinite(audioCtx.outputLatency) && audioCtx.outputLatency >= 0) {
+          caps.hasOutputLatency = true;
+          caps.outputLatency = audioCtx.outputLatency;
+        }
+        if (typeof audioCtx.getOutputTimestamp === "function") {
+          caps.hasOutputTimestamp = true;
+          const ts = audioCtx.getOutputTimestamp();
+          if (ts) {
+            if (isFinite(ts.contextTime)) caps.contextTime = ts.contextTime;
+            if (isFinite(ts.performanceTime)) caps.performanceTime = ts.performanceTime;
+          }
+        }
+      }
+    } catch (e) {}
+    return caps;
+  }
+
+  function playoutSnapshot() {
+    const head = playheadSec();
+    const caps = audioCaps();
+    const latency = caps.hasOutputLatency ? caps.outputLatency : 0;
+    const audibleStreamSec = Math.max(0, head - latency);
+    const ntpReady = ntpOffset != null;
+    const snap = {
+      type: "playout",
+      version: VERSION,
+      streamId: streamId,
+      playhead: head,
+      outputLatency: caps.outputLatency,
+      contextTime: caps.contextTime,
+      performanceTime: caps.performanceTime,
+      audibleStreamSec: audibleStreamSec,
+      audibleUnix: ntpReady ? (nowUnix() - ntpOffset) : null,
+      hasOutputLatency: caps.hasOutputLatency,
+      hasOutputTimestamp: caps.hasOutputTimestamp,
+      hasMediaCurrentTime: isFinite(head) && head > 0,
+      ntpReady: ntpReady,
+      deviceName: deviceName,
+    };
+    return snap;
+  }
+
+  setInterval(function () {
+    const senders = (context.getSenders && context.getSenders()) || [];
+    const id = lastSenderId || (senders[0] && (senders[0].id || senders[0].senderId));
+    if (!id) return;
+    try { context.sendCustomMessage(NAMESPACE, id, playoutSnapshot()); } catch (e) {}
+  }, PLAYOUT_MS);
+
+  const options = new cast.framework.CastReceiverOptions();
+  options.playbackConfig = playbackConfig;
+  options.customNamespaces = {};
+  options.customNamespaces[NAMESPACE] = cast.framework.system.MessageType.JSON;
+  options.maxInactivity = 3600;
+  options.disableIdleTimeout = true;
+  if (!window.PartySyncCastStarted) {
+    window.PartySyncCastStarted = true;
+    context.start(options);
+  }
+})();
+
