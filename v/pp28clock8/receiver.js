@@ -1,0 +1,1931 @@
+/* PartySync UTC / world-clock lock decision, pp28clock6.
+ * Keep this block byte-identical at the top of receiver.js (the Pages loader
+ * injects screens/mirror/urlvideo/touch/receiver.js only — never a 6th file).
+ *
+ * Target unix = UTC now − house lead − this room's constant delay.
+ * error = frame PDT − target. Locked ("hold") when |error| < 0.25 s.
+ * pp28clock6: inside the band keep centring toward 0 (rate 1 − 0.06·err, step
+ * ≥ 0.4 %, on at 60 ms / off under 20 ms). pp28clock5 held at rate 1, so a
+ * screen closing from behind at the 2 % floor parked at −250..−230 ms (18:39
+ * run 2: Basement median −232, Theator −224, 12 drop-outs). Speed-up limit is
+ * a starvation projection (ahead − (r−1)·4 s ≥ 1.0 s), not a fixed 1.5 s margin.
+ *
+ * Rules (pp28clock 12:17 test failures in brackets):
+ *  - Never seek to the live edge. A seek target must sit inside an already
+ *    buffered range AND inside the live seekable range, at least EDGE_MARGIN
+ *    behind the end of both (one 1 s segment + Shaka's 0.5 s starving
+ *    threshold). A target past that is clamped to the nearest safe buffered
+ *    point toward the target, never past it. [Theator sought seekable.end −
+ *    0.05, went STARVING and never resumed.]
+ *  - Rate is only trusted once measured: the playhead's advance over a probe
+ *    window is compared with what the requested rate should have produced.
+ *    If the device ignores it, rate mode becomes "ignored" and gaps are
+ *    closed by safe in-buffer seeks instead. [Basement asked for ~1.08× for
+ *    50 s; error stayed −1854 ms ±1 ms.]
+ *  - Speeding up is refused when the buffer ahead is under EDGE_MARGIN
+ *    (it would just drain into a rebuffer at the edge): "edge-limited".
+ *  - BUFFERING for > 3 s is recovered by seeking back into buffered media
+ *    with at least the rebuffering goal ahead; never waits forever.
+ *  - A seek that did not move the playhead backs off for 15 s (not repeated).
+ *
+ * pp28clock3 (pp28clock2 13:01 test in brackets):
+ *  - Shaka's playable end (seekRange.end = availability end −
+ *    manifest.defaultPresentationDelay) must sit ahead of the target.
+ *    playableEndDelaySec() = lead + delay − EDGE_ROOM_SEC (2.75 s), floor
+ *    0.75 s and never 0 (Shaka treats 0 as "unset" → 3 segments). Lead and
+ *    room delays are unchanged; only Shaka's ceiling moves. [Basement stuck
+ *    at −1150 ms: target 0.86 s past seekRange.end, 2.8 s inside buffer.]
+ *  - Shaka cancels trickPlay (rate > 1, live) once floor(currentTime) ≥
+ *    floor(seekRange.end). Rate > 1 is refused while seekable end is under
+ *    SHAKA_CANCEL_ZONE_SEC ahead ("edge-limited") [pp28clock5: exact rule], and probe windows that
+ *    touched that zone or saw a cancel are discarded, never "ignored".
+ *  - "ignored" never latches: re-probe after REPROBE_MS. [mode flipped to
+ *    ignored at 13:02:04 from Shaka's cancel, then edge-limited forever.]
+ *  - Stall with enough buffered (ahead ≥ rebuffering goal) for > 3 s:
+ *    play() once if paused, else nudge +0.25 s inside the buffer once, then
+ *    back off 15 s. Every buffering tick says why recovery did / didn't fire.
+ *    [Theator BUFFERING at 2.381 with 5.6 s ahead for 64 s; "stalled".]
+ *
+ * pp28clock4 (pp28clock3 17:13 test: room stuck at 0.18 s, err −893 ms):
+ *  - The cancel-zone guard and room use Shaka's OWN seekRange end
+ *    (obs.shakaSeekEnd) — the only range whose end cancels trickPlay
+ *    (player.js setupTrickPlayEventListeners_) and clamps seeks
+ *    (playhead.js reposition_). CAF's range is logged, not obeyed.
+ *  - Shaka's seekRange.end = availability end − delay, and HLS availability
+ *    end is a wall-clock extrapolation frozen at lockStartTime (hls_parser
+ *    determineDuration_) minus the running max segment duration
+ *    (presentation_timeline getLiveEdge_/notifySegments), so it can lag the
+ *    newest real segment. playableEnd() sets the timeline's delay (and, only
+ *    if delay would go below MIN_TL_DELAY_SEC, availabilityTimeOffset up to
+ *    the newest listed segment) so Shaka's end = target + ROOM_SEC, never
+ *    closer than NEWEST_MARGIN_SEC to the newest segment. Target unchanged.
+ *
+ * pp28clock5 (pp28clock4 17:42 test: best |err| 265 ms, 29 edge-limited,
+ * 1 dead seek + 8 seek-noop ticks):
+ *  - The 1.1 s cancel zone is replaced by Shaka's exact rule
+ *    (player.js setupTrickPlayEventListeners_: live && rate > 1 &&
+ *    floor(currentTime) >= floor(seekRange.end) → cancelTrickPlay), predicted
+ *    one tick ahead: seekRange.end advances 1 s/s between ticks and the
+ *    playhead r s/s, so the floors meet within a tick unless the gap stays
+ *    ≥ 1 s: rate r is allowed iff (end − head) − (r − 1)·LOOKAHEAD_SEC ≥ 1.05.
+ *    If the wanted rate would trip it, the largest rate that does not is used.
+ *  - NEWEST_MARGIN_SEC 1.0 → 0.25: Shaka's seekRange.end only drives the
+ *    trickPlay cancel and the seek clamp (playhead.js reposition_), not where
+ *    the screen plays. [Capped end at target+0.67 → edge-limited near −0.3 s.]
+ *  - A rate probe window in which Shaka buffered (stats.bufferingTime grew or
+ *    isBuffering()) is not evidence and is discarded. [17:43:22 0.4 s rebuffer
+ *    read as eff 0.76 → mode "ignored" → seek path.]
+ *  - Seeks go to the media element (glue). CAF PlayerManager.seek drops a seek
+ *    within 1 s of getCurrentTimeSec() ("ignore seek which tries to jump to too
+ *    close time") and any seek while a previous one is pending. [17:43:25
+ *    seek 77.58 → 78.29 (0.71 s) did nothing; the 3 startup seeks were ≥ 2.4 s.]
+ */
+(function (root) {
+  var HOLD_SEC = 0.25;
+  var MAX_RATE = 1.08;
+  var MIN_RATE = 0.95;
+  var RATE_GAIN = 0.06;
+  var MIN_NUDGE = 0.02;
+  var RATE_BAND_SEC = 4.0;
+  var SEG_SEC = 1.0;
+  var STARVE_SEC = 0.5;
+  var EDGE_MARGIN_SEC = SEG_SEC + STARVE_SEC;
+  var PROBE_SEC = 4.0;
+  var PROBE_MIN_EXPECTED_SEC = 0.10;
+  var RATE_IGNORED_RATIO = 0.25;
+  var RATE_WORKS_RATIO = 0.5;
+  var STALL_RECOVER_SEC = 3.0;
+  var RECOVER_EVERY_MS = 5000;
+  var SEEK_COOLDOWN_MS = 4000;
+  var NOOP_BACKOFF_MS = 15000;
+  var MIN_SEEK_MOVE_SEC = 0.10;
+  var EPS = 0.01;
+  var EDGE_ROOM_SEC = 2.75;
+  var MIN_PRES_DELAY_SEC = 0.75;
+  var LOOKAHEAD_SEC = 1.25;      // one combinedSync tick (1 s) + timer slack
+  var CANCEL_EPS_SEC = 0.05;
+  var REPROBE_MS = 12000;
+  var NUDGE_SEC = 0.25;
+  var STALL_REARM_MS = 15000;
+  var ROOM_SEC = 2.0;
+  var NEWEST_MARGIN_SEC = 0.25;
+  var MIN_TL_DELAY_SEC = 0.05;
+  // pp28clock6 centring: inside the 250 ms lock band keep steering toward 0.
+  // Start when |err| ≥ TRIM_ON_SEC, stop below TRIM_OFF_SEC; smallest step TRIM_MIN.
+  var TRIM_ON_SEC = 0.06;
+  var TRIM_OFF_SEC = 0.02;
+  var TRIM_MIN = 0.004;
+  // Starvation projection (replaces the fixed 1.5 s "no speed-up" margin):
+  // a rate r > 1 is allowed if, with no new segment for STARVE_HORIZON_SEC,
+  // at least KEEP_AHEAD_SEC stays buffered: ahead − (r−1)·H ≥ KEEP.
+  var STARVE_HORIZON_SEC = 4.0;
+  var KEEP_AHEAD_SEC = 1.0;
+
+  /* Shaka playable end controller. All in media seconds.
+   * in: { availEnd, availOffset, targetMedia, newestEnd }
+   * out: { delay, offset, seekEnd, wantEnd, limited } */
+  function playableEnd(o) {
+    if (!o || !isFinite(o.availEnd) || !isFinite(o.targetMedia) || !isFinite(o.newestEnd)) return null;
+    var off0 = isFinite(o.availOffset) ? o.availOffset : 0;
+    var raw = o.availEnd - off0;
+    var want = Math.min(o.targetMedia + ROOM_SEC, o.newestEnd - NEWEST_MARGIN_SEC);
+    var need = Math.max(0, want + MIN_TL_DELAY_SEC - raw);
+    var offset = Math.min(need, Math.max(0, o.newestEnd - raw));
+    var avail = raw + offset;
+    var delay = Math.max(MIN_TL_DELAY_SEC, avail - want);
+    var seekEnd = avail - delay;
+    return { delay: delay, offset: offset, seekEnd: seekEnd, wantEnd: want, limited: seekEnd < want - 0.05 };
+  }
+
+  /* Shaka manifest.defaultPresentationDelay for this room. Must be > 0:
+   * hls_parser.js uses `if (config.defaultPresentationDelay)` and falls back
+   * to 3 segments when it is 0. */
+  /* Largest rate ≤ want that Shaka will not cancel before the next tick.
+   * Shaka cancels on any timeupdate where floor(currentTime) >=
+   * floor(seekRange.end) while rate > 1. Between our ticks seekRange.end
+   * advances 1 s per wall second (presentation_timeline getLiveEdge_ uses
+   * Date.now()), the playhead at r. Both cross every integer within a tick, so
+   * the floors never meet iff the gap stays ≥ 1 s for the whole tick:
+   *   (end − head) − (r − 1)·LOOKAHEAD_SEC ≥ 1 + CANCEL_EPS_SEC.
+   * Returns want when want ≤ 1, null when no rate ≥ 1 + MIN_NUDGE is safe. */
+  function cancelSafeRate(head, shEnd, want) {
+    if (!(want > 1)) return want;
+    if (shEnd == null || !isFinite(shEnd) || !isFinite(head)) return want;
+    var gap = shEnd - head;
+    var rMax = 1 + (gap - 1 - CANCEL_EPS_SEC) / LOOKAHEAD_SEC;
+    if (rMax >= want) return want;
+    if (rMax >= 1 + TRIM_MIN) return rMax;
+    return null;
+  }
+
+  /* Largest rate ≤ want that keeps KEEP_AHEAD_SEC buffered after
+   * STARVE_HORIZON_SEC with no new data. null when < 1 + TRIM_MIN. */
+  function starveSafeRate(ahead, want) {
+    if (!(want > 1)) return want;
+    if (!isFinite(ahead)) return null;
+    var rMax = 1 + (ahead - KEEP_AHEAD_SEC) / STARVE_HORIZON_SEC;
+    if (rMax >= want) return want;
+    if (rMax >= 1 + TRIM_MIN) return rMax;
+    return null;
+  }
+
+  /* Centring rate inside the lock band: same gain as catch-up, at least
+   * TRIM_MIN away from 1, never past MIN_RATE/MAX_RATE. */
+  function trimRate(err) {
+    var delta = -err * RATE_GAIN;
+    if (delta > 0 && delta < TRIM_MIN) delta = TRIM_MIN;
+    if (delta < 0 && delta > -TRIM_MIN) delta = -TRIM_MIN;
+    if (delta > MAX_RATE - 1) delta = MAX_RATE - 1;
+    if (delta < MIN_RATE - 1) delta = MIN_RATE - 1;
+    return 1 + delta;
+  }
+
+  function playableEndDelaySec(houseLeadSec, deviceDelaySec) {
+    var sit = Math.max(0, houseLeadSec > 0 ? houseLeadSec : 3.5) + Math.max(0, deviceDelaySec || 0);
+    return Math.max(MIN_PRES_DELAY_SEC, sit - EDGE_ROOM_SEC);
+  }
+
+  function targetUnix(utcNow, houseLeadSec, deviceDelaySec) {
+    return utcNow - Math.max(0, houseLeadSec) - Math.max(0, deviceDelaySec);
+  }
+
+  function errorSec(frameUnix, utcNow, houseLeadSec, deviceDelaySec) {
+    return frameUnix - targetUnix(utcNow, houseLeadSec, deviceDelaySec);
+  }
+
+  function catchUpRate(err) {
+    var delta = -err * RATE_GAIN;
+    if (delta > MAX_RATE - 1) delta = MAX_RATE - 1;
+    if (delta < MIN_RATE - 1) delta = MIN_RATE - 1;
+    if (err <= -HOLD_SEC && delta < MIN_NUDGE) delta = MIN_NUDGE;
+    if (err >= HOLD_SEC && delta > -MIN_NUDGE) delta = -MIN_NUDGE;
+    return 1 + delta;
+  }
+
+  function cleanRanges(ranges) {
+    var out = [];
+    if (!ranges) return out;
+    for (var i = 0; i < ranges.length; i++) {
+      var r = ranges[i];
+      if (r && isFinite(r.start) && isFinite(r.end) && r.end > r.start) out.push({ start: r.start, end: r.end });
+    }
+    out.sort(function (a, b) { return a.start - b.start; });
+    return out;
+  }
+
+  function rangeAt(t, ranges) {
+    for (var i = 0; i < ranges.length; i++) {
+      if (t >= ranges[i].start - EPS && t <= ranges[i].end + EPS) return ranges[i];
+    }
+    return null;
+  }
+
+  /* pp28clock8: start of the next buffered range when it begins within
+   * SMALL_GAP_SEC ahead of a playhead that is in no range; target = start + pad,
+   * kept inside that range and the seekable window. Never backward. */
+  var SMALL_GAP_SEC = 0.5;
+  var GAP_JUMP_PAD_SEC = 0.1;
+  function gapJumpTarget(head, ranges, seekable) {
+    if (!isFinite(head) || rangeAt(head, ranges)) return null;
+    for (var i = 0; i < ranges.length; i++) {
+      var r = ranges[i];
+      if (r.start <= head) continue;
+      if (r.start - head > SMALL_GAP_SEC) return null;
+      var to = r.start + GAP_JUMP_PAD_SEC;
+      if (to >= r.end) return null;
+      if (seekable && isFinite(seekable.end) && to > seekable.end) return null;
+      return to;
+    }
+    return null;
+  }
+
+  function bufferAhead(head, ranges) {
+    var r = rangeAt(head, ranges);
+    return r ? Math.max(0, r.end - head) : 0;
+  }
+
+  /* Safe window inside one buffered range: [start+0.1, end − margin], also
+   * cut to [seekable.start+0.1, seekable.end − margin] when seekable is known. */
+  function safeWindows(ranges, seekable, margin) {
+    var out = [];
+    for (var i = 0; i < ranges.length; i++) {
+      var lo = ranges[i].start + MIN_SEEK_MOVE_SEC;
+      var hi = ranges[i].end - margin;
+      if (seekable && isFinite(seekable.start) && isFinite(seekable.end) && seekable.end > seekable.start) {
+        lo = Math.max(lo, seekable.start + MIN_SEEK_MOVE_SEC);
+        hi = Math.min(hi, seekable.end - margin);
+      }
+      if (hi >= lo) out.push({ lo: lo, hi: hi });
+    }
+    return out;
+  }
+
+  /* Nearest safe point to `desired`. Because it is a clamp into a window,
+   * a point between head and desired is never past the target. */
+  function safeTarget(desired, ranges, seekable, margin) {
+    var w = safeWindows(ranges, seekable, margin);
+    var best = null;
+    for (var i = 0; i < w.length; i++) {
+      var t = Math.min(Math.max(desired, w[i].lo), w[i].hi);
+      if (best == null || Math.abs(t - desired) < Math.abs(best - desired)) best = t;
+    }
+    return best;
+  }
+
+  function newState() {
+    return {
+      rateMode: "unknown",      // unknown | works | ignored
+      lastRate: 1,
+      lastWall: null,
+      lastHead: null,
+      probe: null,              // { wall0, head0, expectedExtra }
+      effRate: null,
+      lastSeek: null,           // { wall, from, to, checked }
+      lastSeekWall: -1e15,
+      noopUntil: -1e15,
+      bufferingSince: null,
+      lastRecoverWall: -1e15,
+      reprobeAt: null,
+      probeDiscards: 0,
+      lastBufT: null,
+      trim: false,              // centring inside the lock band (hysteresis)
+      stall: null               // { head0, playTried, nudgeTried, lastWall }
+    };
+  }
+
+  function resetProbe(s) { s.probe = null; }
+
+  function measure(s, o) {
+    var wall = o.wallMs / 1000;
+    var playing = o.playerState === "playing";
+    // Seek movement check (once, ≥ 0.5 s after the seek).
+    if (s.lastSeek && !s.lastSeek.checked && o.wallMs - s.lastSeek.wall >= 500) {
+      s.lastSeek.checked = true;
+      var dt = (o.wallMs - s.lastSeek.wall) / 1000;
+      var natural = s.lastSeek.from + (playing ? dt : 0);
+      var landed = Math.abs(o.playheadSec - s.lastSeek.to) <= 0.5 + dt * 1.1;
+      var moved = Math.abs(o.playheadSec - natural) >= MIN_SEEK_MOVE_SEC;
+      s.lastSeek.moved = moved && landed;
+      o._seekCheck = (s.lastSeek.moved ? "moved" : (moved ? "off-target" : "no-move")) + "@" + o.playheadSec.toFixed(2) + "/to" + s.lastSeek.to.toFixed(2);
+      if (!s.lastSeek.moved) s.noopUntil = o.wallMs + NOOP_BACKOFF_MS;
+    }
+    // Rate probe: only across clean PLAYING ticks with no seek in between.
+    var clean = playing && s.lastWall != null && s.lastHead != null &&
+      s.lastSeekWall < s.lastWall * 1000 && o.wallMs > s.lastWall * 1000;
+    if (!clean) {
+      resetProbe(s);
+    } else {
+      var dw = wall - s.lastWall;
+      var dh = o.playheadSec - s.lastHead;
+      if (o._nearEdge || o.cancelSeen || o._buffered) {
+        // Shaka cancelled trickPlay or rebuffered inside this window: not evidence.
+        s.probeDiscards++;
+        resetProbe(s);
+      } else if (dw > 0 && dw < 5 && dh > -0.05 && dh < dw * 2) {
+        if (!s.probe) s.probe = { wall0: s.lastWall, head0: s.lastHead, expectedExtra: 0 };
+        s.probe.expectedExtra += (s.lastRate - 1) * dw;
+        var span = wall - s.probe.wall0;
+        var actual = o.playheadSec - s.probe.head0;
+        s.effRate = span > 0 ? actual / span : null;
+        if (span >= PROBE_SEC) {
+          var exp = s.probe.expectedExtra;
+          if (Math.abs(exp) >= PROBE_MIN_EXPECTED_SEC) {
+            var ratio = (actual - span) / exp;
+            if (ratio < RATE_IGNORED_RATIO) { s.rateMode = "ignored"; s.reprobeAt = o.wallMs + REPROBE_MS; }
+            else if (ratio >= RATE_WORKS_RATIO) { s.rateMode = "works"; s.reprobeAt = null; }
+          }
+          s.probe = { wall0: wall, head0: o.playheadSec, expectedExtra: 0 };
+        }
+      } else {
+        resetProbe(s);
+      }
+    }
+    s.lastWall = wall;
+    s.lastHead = o.playheadSec;
+  }
+
+  function result(s, o, d) {
+    d.rateMode = s.rateMode;
+    d.room = o._room;
+    d.probeDiscards = s.probeDiscards;
+    d.effRate = s.effRate;
+    d.margin = o._margin;
+    d.ahead = o._ahead;
+    if (o._seekCheck) d.seekCheck = o._seekCheck;
+    if (d.rate == null) d.rate = 1;
+    s.lastRate = d.rate;
+    if (d.play) s.lastSeekWall = o.wallMs;
+    if (typeof d.seek === "number") {
+      s.lastSeek = { wall: o.wallMs, from: o.playheadSec, to: d.seek, checked: false };
+      s.lastSeekWall = o.wallMs;
+      resetProbe(s);
+    }
+    return d;
+  }
+
+  /* obs: { wallMs, playheadSec, frameUnix, utcNow, houseLeadSec, deviceDelaySec,
+   *        buffered:[{start,end}], seekable:{start,end}|null, playerState,
+   *        rebufferingGoalSec, paused, cancelSeen, shakaSeekEnd,
+ *        shakaBuffering, bufferingTimeSec } */
+  function step(s, obs) {
+    var o = Object.assign({}, obs);
+    o.playerState = String(o.playerState || "playing").toLowerCase();
+    var ranges = cleanRanges(o.buffered);
+    var head = o.playheadSec;
+    o._margin = EDGE_MARGIN_SEC;
+    o._ahead = isFinite(head) ? bufferAhead(head, ranges) : 0;
+
+    if (!(head >= 1)) return result(s, o, { action: "starting", error: 0 });
+    if (o.frameUnix == null || !isFinite(o.frameUnix)) return result(s, o, { action: "no-pdt", error: 0 });
+    if (o.utcNow == null || !isFinite(o.utcNow)) return result(s, o, { action: "no-clock", error: 0 });
+    if (!(o.houseLeadSec > 0)) return result(s, o, { action: "no-lead", error: 0 });
+    var err = errorSec(o.frameUnix, o.utcNow, o.houseLeadSec, o.deviceDelaySec);
+    if (!isFinite(err)) return result(s, o, { action: "no-clock", error: 0 });
+    var sk = o.seekable;
+    var skOk = sk && isFinite(sk.start) && isFinite(sk.end) && sk.end > sk.start;
+    // room = seconds from the world-clock target to Shaka's playable end.
+    // Room and Shaka's cancel zone are measured on Shaka's own seekRange end.
+    var shEnd = isFinite(o.shakaSeekEnd) ? o.shakaSeekEnd : (skOk ? sk.end : null);
+    o._room = shEnd != null ? shEnd - (head - err) : null;
+    o._shEnd = shEnd;
+    // Shaka's cancel condition holding right now (it would cancel any rate > 1).
+    o._nearEdge = shEnd != null && Math.floor(head) >= Math.floor(shEnd);
+    o._buffered = o.shakaBuffering === true ||
+      (isFinite(o.bufferingTimeSec) && s.lastBufT != null && o.bufferingTimeSec > s.lastBufT + 0.01);
+    if (isFinite(o.bufferingTimeSec)) s.lastBufT = o.bufferingTimeSec;
+
+    measure(s, o);
+    if (s.rateMode === "ignored" && s.reprobeAt != null && o.wallMs >= s.reprobeAt) {
+      s.rateMode = "unknown"; s.reprobeAt = null; resetProbe(s);
+    }
+
+    if (o.playerState === "buffering") {
+      if (s.bufferingSince == null) s.bufferingSince = o.wallMs;
+      var stuck = (o.wallMs - s.bufferingSince) / 1000;
+      var rg = (o.rebufferingGoalSec > 0 ? o.rebufferingGoalSec : 2);
+      var enough = o._ahead >= rg;
+      if (!s.stall || Math.abs(head - s.stall.head0) >= MIN_SEEK_MOVE_SEC) {
+        s.stall = { head0: head, playTried: false, nudgeTried: false, lastWall: -1e15 };
+      }
+      var st = s.stall;
+      if (stuck < STALL_RECOVER_SEC) {
+        return result(s, o, { action: "buffering", error: err,
+          why: "waiting " + stuck.toFixed(1) + "/" + STALL_RECOVER_SEC.toFixed(1) + "s ahead " + o._ahead.toFixed(2) + (enough ? ">=" : "<") + "goal " + rg.toFixed(2) });
+      }
+      // pp28clock8: playhead parked in a small hole just before buffered
+      // media (Dec 5 15:32 ET: Theator at 3.816 with 3.93-8.93 buffered, paused
+      // by CAF while buffering, for 8 min). Shaka jumps gaps <= smallGapLimit
+      // (0.5 s) but never while paused (gap_jumping_controller.js: "Don't gap
+      // jump while paused"), and CAF keeps the element paused until media is
+      // buffered at the playhead, so nothing moves. Jump the hole as Shaka
+      // would (gap end + jumpSize-like pad), only forward across the gap.
+      if (!rangeAt(head, ranges) && o.wallMs - s.lastRecoverWall >= RECOVER_EVERY_MS) {
+        var gapTo = gapJumpTarget(head, ranges, o.seekable);
+        if (gapTo != null) {
+          s.lastRecoverWall = o.wallMs;
+          s.stall.head0 = gapTo;
+          return result(s, o, { action: "gap-jump", error: err, seek: gapTo,
+            why: "stuck " + stuck.toFixed(1) + "s in a " + (gapTo - GAP_JUMP_PAD_SEC - head).toFixed(2) + "s hole before buffered media (paused=" + (o.paused == null ? "?" : o.paused) + ")" });
+        }
+      }
+      if (enough) {
+        // Not a buffer shortage: the element is not consuming what it has.
+        if (st.playTried && st.nudgeTried && o.wallMs - st.lastWall >= STALL_REARM_MS) {
+          st.playTried = false; st.nudgeTried = false;
+        }
+        if (o.paused === true && !st.playTried) {
+          st.playTried = true; st.lastWall = o.wallMs;
+          return result(s, o, { action: "recover-play", error: err, play: true,
+            why: "paused " + stuck.toFixed(1) + "s with " + o._ahead.toFixed(2) + "s ahead" });
+        }
+        if (!st.nudgeTried) {
+          st.nudgeTried = true; st.lastWall = o.wallMs;
+          var nudge = head + NUDGE_SEC;
+          var r = rangeAt(head, ranges);
+          var desiredN = head - err;
+          var nudgeOk = r && nudge <= r.end - STARVE_SEC && (!skOk || nudge <= sk.end - EDGE_MARGIN_SEC) && nudge <= desiredN;
+          if (nudgeOk) {
+            st.head0 = nudge; // our own move is not progress
+            return result(s, o, { action: "recover-nudge", error: err, seek: nudge,
+              why: "stuck " + stuck.toFixed(1) + "s with " + o._ahead.toFixed(2) + "s ahead (paused=" + (o.paused == null ? "?" : o.paused) + ")" });
+          }
+          return result(s, o, { action: "stalled", error: err,
+            why: "nudge +" + NUDGE_SEC + "s not safe (past target, buffer end or seekable end)" });
+        }
+        return result(s, o, { action: "stalled", error: err,
+          why: "play=" + (st.playTried ? "tried" : "n/a") + " nudge=tried; retry in " + Math.max(0, (STALL_REARM_MS - (o.wallMs - st.lastWall)) / 1000).toFixed(0) + "s; ahead " + o._ahead.toFixed(2) + ">=goal " + rg.toFixed(2) });
+      }
+      if (o.wallMs - s.lastRecoverWall >= RECOVER_EVERY_MS) {
+        s.lastRecoverWall = o.wallMs;
+        var rm = Math.max(EDGE_MARGIN_SEC, rg + 0.25);
+        var back = safeTarget(head, ranges, o.seekable, rm);
+        if (back != null && Math.abs(back - head) >= MIN_SEEK_MOVE_SEC && back < head) {
+          s.stall.head0 = back;
+          return result(s, o, { action: "recover", error: err, seek: back, why: "buffering " + stuck.toFixed(1) + "s, only " + o._ahead.toFixed(2) + "s ahead < goal " + rg.toFixed(2) });
+        }
+        return result(s, o, { action: "stalled", error: err, why: "only " + o._ahead.toFixed(2) + "s ahead and no earlier buffered point with " + rm.toFixed(2) + "s ahead" });
+      }
+      return result(s, o, { action: "buffering", error: err, why: "short buffer " + o._ahead.toFixed(2) + "s; next recover check in " + ((RECOVER_EVERY_MS - (o.wallMs - s.lastRecoverWall)) / 1000).toFixed(0) + "s" });
+    }
+    s.bufferingSince = null;
+    s.stall = null;
+
+    if (Math.abs(err) < HOLD_SEC) {
+      // Locked. pp28clock5 stopped here at rate 1, so a screen closing from
+      // behind parked at −250..−230 ms. Keep steering toward 0 (action stays
+      // "hold", so "locked" still means |err| < 250 ms).
+      var aErr = Math.abs(err);
+      if (aErr >= TRIM_ON_SEC) s.trim = true;
+      else if (aErr < TRIM_OFF_SEC) s.trim = false;
+      if (!s.trim || s.rateMode === "ignored") return result(s, o, { action: "hold", error: err });
+      var tr = trimRate(err);
+      if (tr > 1) {
+        var tA = starveSafeRate(o._ahead, tr);
+        var tB = tA == null ? null : cancelSafeRate(head, shEnd, tA);
+        if (tB == null) return result(s, o, { action: "hold", error: err, why: "centre: speed-up not safe (ahead " + o._ahead.toFixed(2) + "s)" });
+        tr = tB;
+      }
+      return result(s, o, { action: "hold", error: err, rate: tr, why: "centre" });
+    }
+    s.trim = true;
+
+    if (o.wallMs - s.lastSeekWall < SEEK_COOLDOWN_MS) {
+      return result(s, o, { action: "cooldown", error: err });
+    }
+
+    if (s.rateMode !== "ignored" && Math.abs(err) <= RATE_BAND_SEC) {
+      if (err < 0) {
+        var want0 = catchUpRate(err);
+        var want = starveSafeRate(o._ahead, want0);
+        if (want == null) {
+          return result(s, o, { action: "edge-limited", error: err, why: "only " + o._ahead.toFixed(2) + "s buffered ahead" });
+        }
+        var safe = cancelSafeRate(head, shEnd, want);
+        if (safe == null) {
+          return result(s, o, { action: "edge-limited", error: err, why: "Shaka would cancel >1x: end " + shEnd.toFixed(2) + " − head " + head.toFixed(2) + " = " + (shEnd - head).toFixed(2) + "s < 1s floor gap" });
+        }
+        if (safe < want - 1e-6) {
+          return result(s, o, { action: "rate", error: err, rate: safe, why: "capped " + want.toFixed(3) + "→" + safe.toFixed(3) + " to keep ≥1s to Shaka end " + shEnd.toFixed(2) });
+        }
+        if (want < want0 - 1e-6) {
+          return result(s, o, { action: "rate", error: err, rate: want, why: "capped " + want0.toFixed(3) + "→" + want.toFixed(3) + " to keep " + KEEP_AHEAD_SEC + "s buffered" });
+        }
+        return result(s, o, { action: "rate", error: err, rate: want });
+      }
+      return result(s, o, { action: "rate", error: err, rate: catchUpRate(err) });
+    }
+
+    if (o.wallMs < s.noopUntil) {
+      return result(s, o, { action: "seek-noop", error: err });
+    }
+    var desired = Math.max(0, head - err);
+    var t = safeTarget(desired, ranges, o.seekable, EDGE_MARGIN_SEC);
+    // Must move toward the target and never past it.
+    if (t != null && Math.abs(t - head) > Math.abs(desired - head)) t = null;
+    if (t == null || Math.abs(t - head) < MIN_SEEK_MOVE_SEC || (t - head) * (desired - head) <= 0) {
+      return result(s, o, { action: err < 0 ? "edge-limited" : "unbuffered", error: err,
+        why: t == null ? "no safe buffered point" : "safe point does not move toward target" });
+    }
+    return result(s, o, { action: "seek", error: err, seek: t, why: Math.abs(t - desired) > 0.01 ? "clamped-to-buffer" : "in-buffer" });
+  }
+
+  root.CombinedCatchUp = {
+    HOLD_SEC: HOLD_SEC,
+    MAX_RATE: MAX_RATE,
+    MIN_RATE: MIN_RATE,
+    RATE_BAND_SEC: RATE_BAND_SEC,
+    EDGE_MARGIN_SEC: EDGE_MARGIN_SEC,
+    PROBE_SEC: PROBE_SEC,
+    STALL_RECOVER_SEC: STALL_RECOVER_SEC,
+    SMALL_GAP_SEC: SMALL_GAP_SEC,
+    gapJumpTarget: gapJumpTarget,
+    EDGE_ROOM_SEC: EDGE_ROOM_SEC,
+    LOOKAHEAD_SEC: LOOKAHEAD_SEC,
+    cancelSafeRate: cancelSafeRate,
+    starveSafeRate: starveSafeRate,
+    trimRate: trimRate,
+    TRIM_ON_SEC: TRIM_ON_SEC,
+    TRIM_OFF_SEC: TRIM_OFF_SEC,
+    TRIM_MIN: TRIM_MIN,
+    STARVE_HORIZON_SEC: STARVE_HORIZON_SEC,
+    KEEP_AHEAD_SEC: KEEP_AHEAD_SEC,
+    REPROBE_MS: REPROBE_MS,
+    NUDGE_SEC: NUDGE_SEC,
+    playableEndDelaySec: playableEndDelaySec,
+    playableEnd: playableEnd,
+    ROOM_SEC: ROOM_SEC,
+    NEWEST_MARGIN_SEC: NEWEST_MARGIN_SEC,
+    targetUnix: targetUnix,
+    errorSec: errorSec,
+    catchUpRate: catchUpRate,
+    safeTarget: safeTarget,
+    newState: newState,
+    step: step
+  };
+})(typeof window !== "undefined" ? window : globalThis);
+
+/* PartySync CAF Web Receiver. Clock math matches CastReceiverClock.swift and StreamSampleSync.swift.
+ * Version pp9-2026-11-27b: each report names a specific WAV sample and the world-clock
+ * instant it leaves the speaker (currentTime − outputLatency, stamped with the synced clock).
+ * The Mac hold loop corrects; clock messages with adjust=false do not also seek the player.
+ * pp10: the screenAck names this file's version (it used to carry screens.js's) and carries
+ * screens.js's diag; a second ack follows 2.5 s later, after the framework's overlay has settled.
+ * pp11 (PP-18): the `screen` message may carry `mirror`, drawn by mirror.js in its own muted
+ * <video> (#ps-mirror-video) over the live WAV session; `mirrorFrame` feeds its JPEG fallback.
+ * The sync loop must only ever touch the CAF media element, never the mirror's video.
+ * pp12 (PP-20): touch.js — Spotify "Up next" BrowseContent on touch screens, carousel taps go to the Mac
+ * (LOAD with entity partysync:queue:… is dropped), a tap wakes the framework controls over the visuals.
+ * pp13: the framework's touch controls and carousel are gone (they paused/replaced the party stream on the
+ * Basement Hub, Nov 29). touch.js draws "Up next" itself. While the party WAV plays, PAUSE / SEEK / media STOP /
+ * queue skips are refused here (the Mac never sends them for WAV; only LOAD, PLAY, GET_STATUS), and a
+ * PAUSED player is resumed at once and reported to the Mac as a `guard` message.
+ * pp28caf / pp28caf2: when config.combinedHlsMedia is set, the CAF player is
+ * the heard combined music+video stream. Per-device trims (acousticOffsetMs)
+ * plus house lead schedule that player from PROGRAM-DATE-TIME; the WAV clock
+ * loop must not seek it. A fatal media error reports combinedFallback once so
+ * the Mac can return this screen to WAV + muted overlay. With the flag off,
+ * behavior matches pp15i.
+ * pp28caf2: Shaka's default HLS seek range is 0-width, so a house-clock seek
+ * was rejected and the Theator snapped back to the live edge every ~4 s
+ * (currentTime 6.069 → 2.282 → 7.933). Open a 15 s availability window, seek
+ * through playerManager, and report errorMs / pictureErrorMs / fps / drops.
+ * pp28caf5: combined LOAD fully replaces leftover media and the overlay
+ * player. Teardown the overlay even before the CAF element exists, and
+ * ignore later screen/mirror messages while combined HLS is on.
+ * pp28caf7: Shaka liveSync is forced off so only house-clock PDT catch-up
+ * moves the playhead; combinedSync reports the observed playbackRate.
+ * pp28caf8: sit-behind is house lead + this room's delay (not a fixed 2 s,
+ * which sat ahead of the 3.5 s house clock and left only ~1 s of buffer).
+ * A clock message can provisionally arm PartySyncHouseClock from t0/t1 so
+ * catch-up is not stuck at no-clock until the Mac echoes ntpOffset.
+ * pp28caf6: CAF/Shaka does not expose getStartDate() on the official
+ * media element, so catch-up was stuck at errorMs=+0.0 / no-pdt. Use
+ * Shaka getPlayheadTimeAsDate / getPresentationStartTimeAsDate, and the
+ * Mac clock field pdtOriginUnix (PROGRAM-DATE-TIME − mediaStart) as a
+ * fallback, then seek the combined stream to the house clock.
+ * pp28caf9: catch-up is locked to the Online / UTC clock (device time minus
+ * a min-RTT NTP offset). The target frame is UTC now minus house lead minus
+ * this room's constant delay. CAF's media element often has empty TimeRanges
+ * while Shaka is playing, so catch-up used to report unbuffered and never
+ * seek. Seek anyway in that case, and clamp to the buffered window when the
+ * target is past the live edge or before the first range.
+ * pp28clock: world-clock lock. Ordinary drift is closed by playbackRate
+ * (0.95–1.08), not by seeking — the same idea as Shaka liveSync, aimed at
+ * UTC now − lead − delay instead of the live edge. A hard seek is only
+ * used when |error| > 2 s, the player is PLAYING, and the target is inside
+ * the live seekable window. Seeks go through Shaka and the media element,
+ * not only playerManager.seek (which often did not move the playhead).
+ * Seeking while BUFFERING is refused. A seek that does not move the
+ * playhead is not repeated. safeSeekOffset is 0 (Chromecast default is 5 s).
+ * availabilityWindowOverride is 30 s. Clock UI on the Mac should treat
+ * combinedSync action=hold (|error| < 250 ms) as locked.
+ * pp28clock6 (18:39 test): the lock keeps centring inside the 250 ms band
+ * (CombinedCatchUp trim; "hold" still means locked). A network-class CAF
+ * error (detailedErrorCode 300–399; CAF maps every Shaka NETWORK error on HLS
+ * to 310) no longer sends combinedFallback at once: the receiver recovers
+ * inside Shaka's live window (seek to the world-clock target clamped to the
+ * window, Shaka retryStreaming, play) and only falls back if no new media is
+ * buffered within 10 s, or after 3 recover windows in a minute. Shaka's own
+ * live default is to retry these errors (player.js
+ * defaultStreamingFailureCallback_). Every combinedSync logs request ages
+ * (rq= since the last playlist/segment request, open= unanswered count and
+ * oldest age) so a fetch silence like 18:37:26 can be told apart from a
+ * stalled socket.
+ * pp28clock5 (17:42 test): seeks set the media element's currentTime (what
+ * Shaka's playhead.js and CAF's own element player do). CAF
+ * PlayerManager.seek ignores a seek < 1 s from getCurrentTimeSec() and any
+ * seek while one is pending (cast_receiver_framework.js), which killed the
+ * 0.71 s in-buffer seek at 17:43:25. Each seek logs seekVia / seekRb (the
+ * element's currentTime read straight back) and the next check tick logs
+ * seekChk. Shaka isBuffering / stats.bufferingTime feed the rate probe.
+ * pp28clock4 (17:13 test): every combinedSync logs CAF / Shaka / element
+ * seekable ends, Shaka's availability end, delay, availability offset,
+ * newest segment end, max segment duration and which end binds. Shaka's
+ * timeline delay is steered each tick (CombinedCatchUp.playableEnd) so its
+ * seekRange end sits ROOM_SEC past the world-clock target. The lock obeys
+ * Shaka's range (element.seekable mirrors it via MediaSource
+ * setLiveSeekableRange, streaming_engine.js); CAF's range is reported only.
+ *
+ * pp28clock3 (13:01 test): Shaka playable end moved ahead of the target via
+ * manifest.defaultPresentationDelay = CombinedCatchUp.playableEndDelaySec
+ * (lead + delay − 2.75 s, ≥ 0.75 s); lead, room delays and rebuffering /
+ * buffering goals unchanged. Rate mode re-probes. Every combinedSync carries
+ * element + Shaka diagnostics (paused, readyState, networkState, error,
+ * isBuffering, stats, last segment age). Stalls with enough buffer get one
+ * play() or one +0.25 s in-buffer nudge, then back off.
+ *
+ * pp28clock2 (12:17 test: Theator sought the live edge and starved forever;
+ * Basement asked for ~1.08x for 50 s and its error never moved):
+ *  - Decision is CombinedCatchUp.step (top of this file), stateful.
+ *  - Seeks never go to the live edge: only into buffered media that is also
+ *    seekable, >= 1.5 s behind the end of both (1 s segment + Shaka's 0.5 s
+ *    starving threshold). One seek method: playerManager.seek (CAF API);
+ *    media element currentTime only if that is missing.
+ *  - Rate goes through Shaka trickPlay/cancelTrickPlay when Shaka is
+ *    reachable (what Shaka liveSync itself uses), else element playbackRate,
+ *    and is measured: playhead advance vs requested over 4 s. If ignored,
+ *    gaps close with in-buffer seeks instead.
+ *  - BUFFERING > 3 s recovers into buffered media with the rebuffering goal
+ *    ahead. combinedSync carries rate read-backs and buffer numbers (diag). */
+
+(function () {
+  const NAMESPACE = "urn:x-cast:com.partysync.sync";
+  const VERSION = "pp28clock8-2026-12-05";
+  const DEADBAND = 0.025;
+  const SEEK_THRESHOLD = 0.150;
+  const MIN_RATE = 0.97;
+  const MAX_RATE = 1.03;
+  const RATE_PER_SEC = 0.03 / 0.150;
+  const PLAYOUT_MS = 400;
+
+  const context = cast.framework.CastReceiverContext.getInstance();
+  const playerManager = context.getPlayerManager();
+
+  const playbackConfig = Object.assign(new cast.framework.PlaybackConfig(), {
+    autoPauseDuration: 0.3,
+    autoResumeDuration: 0.5,
+    autoResumeNumberOfSegments: 1,
+  });
+
+  let acousticOffsetSec = 0;
+  let combinedHlsMedia = false;
+  let houseLeadSecCfg = 0;
+  let pdtOriginUnix = null;
+  let combinedFallbackSent = false;
+  let deviceName = "";
+  let ntpOffset = null;
+  let ntpBestRtt = null;
+  let ntpRtt = null;
+  let lastSeq = 0;
+  let lastMediaAtT0 = 0;
+  let lastT0 = 0;
+  let lastSenderId;
+  let streamId = null;
+  let audioCtx;
+
+  function nowUnix() {
+    return Date.now() / 1000;
+  }
+
+  // Shared house clock for overlay picture (mirror.js / urlvideo.js).
+  // unixNow is Mac/house NTP time: device unix minus the measured offset.
+  window.PartySyncHouseClock = {
+    ready: function () { return ntpOffset != null; },
+    unixNow: function () { return nowUnix() - (ntpOffset || 0); }
+  };
+
+  function videoEl() {
+    // Official CAF media element. querySelector does not pierce the
+    // framework's shadow tree, so catch-up never saw the player and
+    // never reported lock numbers.
+    try {
+      if (playerManager && typeof playerManager.getMediaElement === "function") {
+        var el = playerManager.getMediaElement();
+        if (el) return el;
+      }
+    } catch (e) {}
+    return document.querySelector("video:not(#ps-mirror-video):not(#ps-url-video)");
+  }
+
+  function playheadSec() {
+    const v = videoEl();
+    if (v && isFinite(v.currentTime)) return v.currentTime;
+    try {
+      const t = playerManager.getCurrentTimeSec();
+      if (typeof t === "number" && isFinite(t)) return t;
+    } catch (e) {}
+    return 0;
+  }
+
+  function setRate(rate) {
+    const r = Math.max(MIN_RATE, Math.min(MAX_RATE, rate));
+    const v = videoEl();
+    if (v) v.playbackRate = r;
+    return r;
+  }
+
+  function seekTo(t) {
+    const v = videoEl();
+    nlOwnSeek = "wav";
+    try { if (v) v.currentTime = Math.max(0, t); } finally { nlOwnSeek = null; }
+  }
+
+  function clamp(x, a, b) {
+    return Math.min(b, Math.max(a, x));
+  }
+
+  function ntpOffsetSec(t0, t1, t2, t3) {
+    return ((t1 - t0) + (t2 - t3)) / 2;
+  }
+
+  function targetMediaSec(mediaTimeAtT0, t0Mac, nowMac, acoustic) {
+    const elapsed = Math.max(0, nowMac - t0Mac);
+    return mediaTimeAtT0 + elapsed - Math.max(0, acoustic);
+  }
+
+  function correction(playhead, target) {
+    const err = playhead - target;
+    if (!isFinite(err)) return { action: "hold", rate: 1, error: 0 };
+    if (Math.abs(err) < DEADBAND) return { action: "hold", rate: 1, error: err };
+    if (Math.abs(err) >= SEEK_THRESHOLD) {
+      return { action: "seek", rate: 1, seek: Math.max(0, target), error: err };
+    }
+    const delta = clamp(err * RATE_PER_SEC, -0.03, 0.03);
+    return { action: "rate", rate: clamp(1 - delta, MIN_RATE, MAX_RATE), error: err };
+  }
+
+  function recordStream(msg) {
+    if (msg.streamId != null && isFinite(Number(msg.streamId))) {
+      streamId = Number(msg.streamId);
+    }
+  }
+
+  function sendPong(senderId, t0, t1, t2, extra) {
+    const body = Object.assign({
+      type: "pong",
+      seq: lastSeq,
+      t0: t0,
+      t1: t1,
+      t2: t2,
+      playhead: playheadSec(),
+      deviceName: deviceName,
+    }, extra || {});
+    context.sendCustomMessage(NAMESPACE, senderId, body);
+  }
+
+  function noteClock(msg, senderId) {
+    const t1 = nowUnix();
+    const t0 = Number(msg.t0);
+    if (!isFinite(t0)) return;
+    lastSeq = Number(msg.seq) || 0;
+    recordStream(msg);
+    // Prefer a min-RTT filtered echo from the Mac (OnlineClock / ReceiverNtpFilter).
+    // A fat sample must not overwrite a tighter one. Provisional t1-t0 only
+    // arms the clock until the first good echo.
+    if (typeof msg.ntpOffset === "number" && isFinite(msg.ntpOffset)) {
+      var echoRtt = (typeof msg.ntpRtt === "number" && isFinite(msg.ntpRtt)) ? msg.ntpRtt : null;
+      if (ntpBestRtt == null || (echoRtt != null && echoRtt < ntpBestRtt)) {
+        ntpOffset = msg.ntpOffset;
+        if (echoRtt != null) ntpBestRtt = echoRtt;
+      } else if (ntpOffset == null) {
+        ntpOffset = msg.ntpOffset;
+      }
+    } else if (ntpOffset == null && isFinite(t0)) {
+      ntpOffset = t1 - t0;
+    }
+    const t2 = nowUnix();
+    // Leave a true zero / wall-clock default out of it — only a measured
+    // or provisional t0/t1 offset marks the house clock ready.
+    sendPong(senderId, t0, t1, t2, { ntpReady: ntpOffset != null, combinedHls: combinedHlsMedia });
+    const mediaTime = Number(msg.mediaTime);
+    // Store before the combined early return — adjust=false skips WAV seek
+    // but the origin is what catchUpCombined uses for real errorMs.
+    if (typeof msg.pdtOriginUnix === "number" && isFinite(msg.pdtOriginUnix) && msg.pdtOriginUnix > 1e9) {
+      pdtOriginUnix = msg.pdtOriginUnix;
+    }
+    // Combined HLS is scheduled from PROGRAM-DATE-TIME + this room's trim.
+    // A WAV mediaTime would yank the CAF playhead off the house clock.
+    if (combinedHlsMedia || msg.adjust === false || !isFinite(mediaTime)) return;
+    lastMediaAtT0 = mediaTime;
+    lastT0 = t0;
+    const nowMac = t1 - (ntpOffset || 0);
+    const target = targetMediaSec(mediaTime, t0, nowMac, acousticOffsetSec);
+    const head = playheadSec();
+    const corr = correction(head, target);
+    let rate = 1;
+    if (corr.action === "seek") {
+      seekTo(corr.seek);
+      rate = setRate(1);
+    } else if (corr.action === "rate") {
+      rate = setRate(corr.rate);
+    } else {
+      rate = setRate(1);
+    }
+    sendPong(senderId, t0, t1, t2, { errorMs: corr.error * 1000, rate: rate });
+  }
+
+  function onMessage(event) {
+    if (event && event.senderId) lastSenderId = event.senderId;
+    const msg = event.data || {};
+    const type = msg.type;
+    if (type === "config") {
+      if (typeof msg.acousticOffsetMs === "number") {
+        acousticOffsetSec = Math.max(0, msg.acousticOffsetMs) / 1000;
+      }
+      if (typeof msg.houseLeadMs === "number" && isFinite(msg.houseLeadMs)) {
+        houseLeadSecCfg = Math.max(0, msg.houseLeadMs) / 1000;
+      }
+      if (typeof msg.combinedHlsMedia === "boolean") {
+        combinedHlsMedia = msg.combinedHlsMedia;
+        if (combinedHlsMedia) combinedFallbackSent = false;
+        window.PartySyncCombinedConfigured = true;
+      }
+      if (typeof msg.deviceName === "string") deviceName = msg.deviceName;
+      recordStream(msg);
+      applyCombinedPlayer();
+      var hello = {
+        type: "hello",
+        deviceName: deviceName,
+        acousticOffsetMs: acousticOffsetSec * 1000,
+        houseLeadMs: houseLeadSecCfg * 1000,
+        combinedHlsMedia: combinedHlsMedia,
+        version: VERSION,
+      };
+      if (window.PartySyncUrlVideo) {
+        try { hello.videoCaps = window.PartySyncUrlVideo.caps(); } catch (e) {}
+      }
+      context.sendCustomMessage(NAMESPACE, event.senderId, hello);
+      return;
+    }
+    if (type === "clock") {
+      noteClock(msg, event.senderId);
+    }
+    if (type === "mirrorFrame") {
+      if (combinedHlsMedia) { teardownCombinedOverlays(); return; }
+      if (window.PartySyncMirror) window.PartySyncMirror.frame(msg);
+      return;
+    }
+    if (type === "screen" && window.PartySyncScreens) {
+      var sender = event.senderId;
+      if (combinedHlsMedia) {
+        teardownCombinedOverlays();
+      } else if (window.PartySyncMirror) {
+        try {
+          var mirrorMsg = msg.mirror
+            ? Object.assign({}, msg.mirror, {
+                audioDelayMs: msg.audioDelayMs || 0,
+                houseLeadMs: msg.houseLeadMs || 0
+              })
+            : msg.mirror;
+          window.PartySyncMirror.update(mirrorMsg, function (body) { context.sendCustomMessage(NAMESPACE, sender, body); });
+        } catch (e) {}
+      }
+      if (combinedHlsMedia) {
+        /* overlay already torn down */
+      } else if (window.PartySyncUrlVideo) {
+        try {
+          var urlMsg = msg.urlVideo
+            ? Object.assign({}, msg.urlVideo, {
+                audioDelayMs: msg.audioDelayMs || 0,
+                houseLeadMs: msg.houseLeadMs || 0
+              })
+            : msg.urlVideo;
+          window.PartySyncUrlVideo.update(urlMsg, function (body) { context.sendCustomMessage(NAMESPACE, sender, body); });
+        } catch (e) {}
+      }
+      var shown = window.PartySyncScreens.update(msg);
+      if (window.PartySyncUrlVideo) {
+        try { Object.assign(shown, window.PartySyncUrlVideo.status()); } catch (e) {}
+      }
+      if (window.PartySyncTouch) {
+        // Spotify "Up next" (touch screens only; pp13 draws it in our own panel; absent queue hides it).
+        try {
+          window.PartySyncTouch.setSender(function (body) { context.sendCustomMessage(NAMESPACE, sender, body); });
+          shown.touchUi = window.PartySyncTouch.update(msg.queue);
+        } catch (e) { shown.touchUi = { error: String(e) }; }
+      }
+      context.sendCustomMessage(NAMESPACE, sender, Object.assign({ type: "screenAck", version: VERSION }, shown));
+      setTimeout(function () {
+        try {
+          var later = window.PartySyncScreens.update(msg);
+          context.sendCustomMessage(NAMESPACE, sender, Object.assign({ type: "screenAck", version: VERSION, late: true }, later));
+        } catch (e) {}
+      }, 2500);
+    }
+  }
+
+  function applyCombinedPlaybackConfig(config) {
+    if (!config || !combinedHlsMedia) return config;
+    // 0.3 s autoPause starved 1080p60 after a seek (Theator BUFFERING every
+    // ~5 s). Combined audio is in this same stream, so a stall is a glitch.
+    config.autoPauseDuration = 1.0;
+    config.autoResumeDuration = 1.5;
+    config.autoResumeNumberOfSegments = 2;
+    // Sit-behind must be house lead + this room's delay — the same target
+    // catch-up uses (HouseMusicDelay.hlsLiveSyncSec). A fixed 2 s sat ahead
+    // of the 3.5 s house clock, left ~1 s of buffer (rebufferingGoal 1 s),
+    // and is the same mismatch that made hls.js stutter on Theator 1080p60.
+    var delay = (houseLeadSecCfg > 0 ? houseLeadSecCfg : 3.5) + (acousticOffsetSec > 0 ? acousticOffsetSec : 0);
+    var shaka = config.shakaConfig || {};
+    var manifest = shaka.manifest || {};
+    // pp28clock3: Shaka seekRange.end = availability end − this value
+    // (presentation_timeline.js getSeekRangeEnd). At lead + delay (3.85 s
+    // Basement) the world-clock target sat 0.86 s PAST seekRange.end while
+    // 2.8 s inside the buffer (13:01 test), so Shaka cancelled trickPlay and
+    // our seeks were refused. Only Shaka's ceiling moves; the target is
+    // still UTC − lead − delay. Must stay > 0 (0 means "unset" in hls_parser).
+    manifest.defaultPresentationDelay = window.CombinedCatchUp.playableEndDelaySec(houseLeadSecCfg, acousticOffsetSec);
+    combinedPresDelaySec = manifest.defaultPresentationDelay;
+    // Shaka's default HLS seek range is 0-width: seeks to the house target
+    // were rejected and the playhead snapped back to the live edge.
+    manifest.availabilityWindowOverride = 30;
+    shaka.manifest = manifest;
+    // CAF docs: autoPauseDuration is not supported by Shaka Player. Buffer
+    // goals have to be set on shakaConfig.streaming (Shaka Network and
+    // Buffering tutorial: rebufferingGoal < bufferingGoal).
+    var streaming = shaka.streaming || {};
+    streaming.rebufferingGoal = Math.max(2.0, delay - 1.5);
+    streaming.bufferingGoal = Math.max(4.0, delay + 1.0);
+    if (streaming.bufferBehind == null) streaming.bufferBehind = 15;
+    // One sync controller only: ours, on house-clock PDT. Shaka's liveSync
+    // catch-up changes playbackRate toward the live edge and fights that
+    // lock (PlayerConfiguration.streaming.liveSync; PR #5304). Default is
+    // off; set it explicitly for both the current object shape and the
+    // older boolean. Also keep low-latency / VOD rate trim off so a short
+    // buffer cannot slip into slow motion.
+    if (streaming.liveSync && typeof streaming.liveSync === "object") {
+      streaming.liveSync.enabled = false;
+    } else {
+      streaming.liveSync = { enabled: false };
+    }
+    streaming.vodDynamicPlaybackRate = false;
+    streaming.lowLatencyMode = false;
+    // Chromecast Shaka default is 5 s, which would land a house-clock seek
+    // five seconds early (PlayerConfiguration.streaming.safeSeekOffset).
+    streaming.safeSeekOffset = 0;
+    streaming.safeSeekEndOffset = 0;
+    shaka.streaming = streaming;
+    config.shakaConfig = shaka;
+    return config;
+  }
+
+  playerManager.setMediaPlaybackInfoHandler((loadRequest, config) => {
+    config.autoPauseDuration = 0.3;
+    config.autoResumeDuration = 0.5;
+    config.autoResumeNumberOfSegments = 1;
+    applyCombinedPlaybackConfig(config);
+    return config;
+  });
+
+  function teardownCombinedOverlays() {
+    try { document.body.classList.remove("ps-mirror"); } catch (e) {}
+    if (window.PartySyncMirror) {
+      try { window.PartySyncMirror.update(null, function () {}); } catch (e) {}
+    }
+    if (window.PartySyncUrlVideo) {
+      try { window.PartySyncUrlVideo.update(null, function () {}); } catch (e) {}
+    }
+    try {
+      var ov = document.getElementById("ps-mirror-video");
+      if (ov) { try { ov.pause(); } catch (e2) {} ov.removeAttribute("src"); try { ov.load(); } catch (e2) {} }
+    } catch (e) {}
+    try {
+      var uv = document.getElementById("ps-url-video");
+      if (uv) { try { uv.pause(); } catch (e2) {} uv.removeAttribute("src"); }
+    } catch (e) {}
+  }
+
+  function applyCombinedPlayer() {
+    if (combinedHlsMedia) {
+      try {
+        var v = combinedEl();
+        if (v) { v.muted = false; v.defaultMuted = false; v.removeAttribute("muted"); }
+      } catch (e) {}
+      teardownCombinedOverlays();
+    }
+  }
+
+  function shakaPlayer() {
+    try {
+      if (playerManager && typeof playerManager.getShakaPlayer === "function") {
+        var sh = playerManager.getShakaPlayer();
+        if (sh) return sh;
+      }
+    } catch (e) {}
+    try {
+      var p = playerManager && playerManager.getPlayer && playerManager.getPlayer();
+      if (p && (p.getPlayheadTimeAsDate || p.getPresentationStartTimeAsDate)) return p;
+    } catch (e) {}
+    return null;
+  }
+
+  function combinedFrameUnix(v) {
+    try {
+      var sh = shakaPlayer();
+      if (sh) {
+        if (typeof sh.getPlayheadTimeAsDate === "function") {
+          var ph = sh.getPlayheadTimeAsDate();
+          if (ph && !isNaN(ph.getTime()) && ph.getTime() > 0) return ph.getTime() / 1000;
+        }
+        if (typeof sh.getPresentationStartTimeAsDate === "function") {
+          var st = sh.getPresentationStartTimeAsDate();
+          if (st && !isNaN(st.getTime()) && st.getTime() > 0 && v && isFinite(v.currentTime)) {
+            return st.getTime() / 1000 + v.currentTime;
+          }
+        }
+      }
+    } catch (e) {}
+    try {
+      if (v && typeof v.getStartDate === "function") {
+        var d = v.getStartDate();
+        if (d && !isNaN(d.getTime()) && d.getTime() > 0) return d.getTime() / 1000 + v.currentTime;
+      }
+    } catch (e) {}
+    if (pdtOriginUnix != null && isFinite(pdtOriginUnix) && v && isFinite(v.currentTime)) {
+      return pdtOriginUnix + v.currentTime;
+    }
+    return null;
+  }
+
+  var lastQualAt = 0;
+  var lastDecoded = 0;
+  var lastFps = 0;
+
+  var combinedElSource = "none";
+  function combinedEl() {
+    try {
+      var sh = shakaPlayer();
+      if (sh && typeof sh.getMediaElement === "function") {
+        var se = sh.getMediaElement();
+        if (se) { combinedElSource = "shaka"; return se; }
+      }
+    } catch (e) {}
+    try {
+      if (playerManager && typeof playerManager.getMediaElement === "function") {
+        var pe = playerManager.getMediaElement();
+        if (pe) { combinedElSource = "pm"; return pe; }
+      }
+    } catch (e) {}
+    var q = document.querySelector("video:not(#ps-mirror-video):not(#ps-url-video)");
+    combinedElSource = q ? "query" : "none";
+    return q;
+  }
+
+  function combinedQuality() {
+    var v = combinedEl();
+    var q = null;
+    try { if (v && v.getVideoPlaybackQuality) q = v.getVideoPlaybackQuality(); } catch (e) {}
+    var now = Date.now();
+    var fps = lastFps;
+    var dropped = q ? q.droppedVideoFrames : null;
+    if (q && lastQualAt && now > lastQualAt) {
+      lastFps = fps = (q.totalVideoFrames - lastDecoded) / ((now - lastQualAt) / 1000);
+    }
+    if (q) { lastDecoded = q.totalVideoFrames; lastQualAt = now; }
+    return { fps: isFinite(fps) ? fps : null, dropped: dropped };
+  }
+
+  function num(x, d) { return (typeof x === "number" && isFinite(x)) ? x.toFixed(d) : "-"; }
+
+  function rateReadback() {
+    var out = { el: null, sh: null, pm: null };
+    try { var v = combinedEl(); if (v && isFinite(v.playbackRate)) out.el = v.playbackRate; } catch (e) {}
+    try { var sh = shakaPlayer(); if (sh && typeof sh.getPlaybackRate === "function") out.sh = sh.getPlaybackRate(); } catch (e) {}
+    try { if (typeof playerManager.getPlaybackRate === "function") out.pm = playerManager.getPlaybackRate(); } catch (e) {}
+    return out;
+  }
+
+  function reportCombinedSync(err, action, decision) {
+    var q = combinedQuality();
+    var d = decision || {};
+    var rb = rateReadback();
+    var rate = (typeof d.rate === "number" && isFinite(d.rate) && d.rate > 0) ? d.rate : 1;
+    var body = {
+      type: "combinedSync",
+      errorMs: err * 1000,
+      audioErrorMs: err * 1000,
+      pictureErrorMs: err * 1000,
+      action: action,
+      rate: rate,
+      rateEl: rb.el,
+      rateShaka: rb.sh,
+      ratePm: rb.pm,
+      effRate: d.effRate,
+      rateMode: d.rateMode,
+      bufferAheadSec: d.ahead,
+      elSource: combinedElSource
+    };
+    body.diag = "req=" + num(rate, 3) + " el=" + num(rb.el, 3) + " sh=" + num(rb.sh, 3) +
+      " pm=" + num(rb.pm, 3) + " eff=" + num(d.effRate, 3) + " mode=" + (d.rateMode || "-") +
+      " ahead=" + num(d.ahead, 2) + " head=" + num(d.head, 2) +
+      " buf=" + (d.bufStr || "-") + " sk=" + (d.skStr || "-") +
+      (typeof d.seek === "number" ? " seek=" + num(d.seek, 2) : "") +
+      (d.seekOut ? " seekVia=" + d.seekOut.via + " seekRb=" + num(d.seekOut.rb, 2) + " pmT=" + num(d.seekOut.pmT, 2) : "") +
+      (d.seekCheck ? " seekChk=" + d.seekCheck : "") +
+      (d.why ? " why=" + d.why : "") + " src=" + combinedElSource +
+      " sameEl=" + (d.sameEl == null ? "-" : (d.sameEl ? "y" : "n")) +
+      " state=" + (d.state || "-");
+    var e = d.el || {};
+    function yn(b) { return b == null ? "-" : (b ? "1" : "0"); }
+    body.diag += " room=" + num(d.room, 2) + " pdelay=" + num(combinedPresDelaySec, 2) +
+      " cancel=" + yn(d.cancelSeen) + " disc=" + (d.probeDiscards == null ? "-" : d.probeDiscards) +
+      (d.playHow ? " play=" + d.playHow : "") +
+      " p=" + yn(e.paused) + " rs=" + (e.readyState == null ? "-" : e.readyState) +
+      " ns=" + (e.networkState == null ? "-" : e.networkState) + " end=" + yn(e.ended) + " sking=" + yn(e.seeking) +
+      " shBuf=" + yn(e.shBuffering) + " stalls=" + (e.stalls == null ? "-" : e.stalls) + " gaps=" + (e.gaps == null ? "-" : e.gaps) +
+      " bufT=" + num(e.bufTime, 1) + " dec=" + (e.decoded == null ? "-" : e.decoded) +
+      " segs=" + e.segs + " segAge=" + num(e.segAgeSec, 1) +
+      (e.rq ? " rq=" + num(e.rq.reqAgeSec, 1) + " open=" + e.rq.open + "/" + num(e.rq.oldestSec, 1) + (e.rq.lost ? " lost=" + e.rq.lost : "") : "") +
+      (d.nrec ? " nrec=" + d.nrec : "") +
+      (e.errCode != null ? " err=" + e.errCode + ":" + (e.errMsg || "").replace(/\s+/g, "_") : " err=-");
+    var vw = d.views || {}, st = d.steer || {};
+    function rg(r) { return r ? num(r.start, 2) + "-" + num(r.end, 2) : "-"; }
+    body.diag += " caf=" + rg(vw.caf) + " shk=" + rg(vw.shaka) + " elk=" + rg(vw.el) + " bind=" + (d.bind || "-") +
+      " avail=" + num(st.avail, 2) + " dly=" + num(st.delay, 2) + " aoff=" + num(st.aoff, 2) +
+      " newest=" + num(st.newest, 2) + " msd=" + num(st.msd, 2) + " cfgD=" + num(d.cfgDelay, 2) +
+      (st.pe ? " want=" + num(st.pe.wantEnd, 2) + " setD=" + num(st.pe.delay, 2) + " setO=" + num(st.pe.offset, 2) + (st.pe.limited ? " pe=limited" : "") : (st.tl ? " pe=-" : " tl=none")) +
+      (st.errSteer ? " steerErr=" + st.errSteer.replace(/\s+/g, "_") : "");
+    body.bind = d.bind;
+    body.room = d.room;
+    body.elPaused = e.paused;
+    body.readyState = e.readyState;
+    body.networkState = e.networkState;
+    body.shBuffering = e.shBuffering;
+    body.segAgeSec = e.segAgeSec;
+    if (q.fps != null && isFinite(q.fps) && q.fps > 0) body.fps = q.fps;
+    if (q.dropped != null) body.droppedFrames = q.dropped;
+    tellMac(body);
+  }
+
+  function cafPlayerState() {
+    try {
+      var st = playerManager.getPlayerState && playerManager.getPlayerState();
+      if (st) return String(st).toLowerCase();
+    } catch (e) {}
+    return "playing";
+  }
+
+  function rangeOf(s, e) {
+    return (isFinite(s) && isFinite(e) && e > s) ? { start: s, end: e } : null;
+  }
+  // All seekable views, kept apart so the log can say which end binds.
+  function combinedSeekableViews() {
+    var out = { caf: null, shaka: null, el: null };
+    try {
+      var live = playerManager.getLiveSeekableRange && playerManager.getLiveSeekableRange();
+      if (live) out.caf = rangeOf(live.start, live.end);
+    } catch (e) {}
+    try {
+      var sh = shakaPlayer();
+      if (sh && typeof sh.seekRange === "function") {
+        var sr = sh.seekRange();
+        if (sr) out.shaka = rangeOf(sr.start, sr.end);
+      }
+    } catch (e) {}
+    try {
+      var el = combinedEl();
+      if (el && el.seekable && el.seekable.length) out.el = rangeOf(el.seekable.start(0), el.seekable.end(el.seekable.length - 1));
+    } catch (e) {}
+    return out;
+  }
+  // The lock obeys Shaka's own range (and the element's, which Shaka sets
+  // from the same timeline). CAF's range is only reported.
+  function combinedSeekableRange(views) {
+    var v = views || combinedSeekableViews();
+    var start = null, end = null;
+    [v.shaka, v.el].forEach(function (r) {
+      if (!r) return;
+      if (start == null) { start = r.start; end = r.end; }
+      else { start = Math.max(start, r.start); end = Math.min(end, r.end); }
+    });
+    if (start == null && v.caf) { start = v.caf.start; end = v.caf.end; }
+    if (start == null || !(end > start)) return null;
+    return { start: start, end: end };
+  }
+  function bindingOf(v) {
+    var best = null, name = "-";
+    ["shaka", "el", "caf"].forEach(function (k) {
+      if (v[k] && (best == null || v[k].end < best - 0.005)) { best = v[k].end; name = k; }
+    });
+    return name;
+  }
+
+  // Shaka's PresentationTimeline (exported getSegmentAvailabilityEnd /
+  // getDelay / setDelay / getAvailabilityTimeOffset / setAvailabilityTimeOffset
+  // / getMaxSegmentEndTime / getMaxSegmentDuration). getManifest() warns on
+  // every call, so it is read once per Shaka instance.
+  var tlFor = null, tlObj = null;
+  function shakaTimeline(sh) {
+    if (!sh) return null;
+    if (tlFor === sh && tlObj) return tlObj;
+    try {
+      var m = typeof sh.getManifest === "function" ? sh.getManifest() : null;
+      var tl = m && m.presentationTimeline;
+      if (tl && typeof tl.getSegmentAvailabilityEnd === "function" && typeof tl.setDelay === "function") {
+        tlFor = sh; tlObj = tl; return tl;
+      }
+    } catch (e) {}
+    return null;
+  }
+  var lastPe = null;
+  function steerPlayableEnd(sh, targetMedia, ranges) {
+    var tl = shakaTimeline(sh);
+    var info = { tl: !!tl };
+    if (!tl) return info;
+    try {
+      if (typeof tl.isLive === "function" && !tl.isLive()) { info.live = false; return info; }
+      info.avail = tl.getSegmentAvailabilityEnd();
+      info.delay = tl.getDelay();
+      info.aoff = typeof tl.getAvailabilityTimeOffset === "function" ? tl.getAvailabilityTimeOffset() : 0;
+      info.newest = typeof tl.getMaxSegmentEndTime === "function" ? tl.getMaxSegmentEndTime() : null;
+      info.msd = typeof tl.getMaxSegmentDuration === "function" ? tl.getMaxSegmentDuration() : null;
+      var bufEnd = (ranges && ranges.length) ? ranges[ranges.length - 1].end : null;
+      var newest = isFinite(info.newest) && info.newest > 0 ? info.newest : bufEnd;
+      if (targetMedia == null || !isFinite(targetMedia) || newest == null) return info;
+      var pe = window.CombinedCatchUp.playableEnd({ availEnd: info.avail, availOffset: info.aoff, targetMedia: targetMedia, newestEnd: newest });
+      if (!pe) return info;
+      info.pe = pe;
+      if (typeof tl.setAvailabilityTimeOffset === "function" && Math.abs(pe.offset - (info.aoff || 0)) > 0.05) {
+        tl.setAvailabilityTimeOffset(pe.offset); info.set = true;
+      }
+      if (Math.abs(pe.delay - info.delay) > 0.05) { tl.setDelay(pe.delay); info.set = true; }
+      lastPe = pe;
+    } catch (e) { info.errSteer = String(e).slice(0, 40); }
+    return info;
+  }
+
+  // One seek method: the media element Shaka plays into. Setting currentTime
+  // is how Shaka's own playhead seeks (playhead.js) and how CAF's element
+  // player implements seek; Shaka's onSeeking_ handler then repositions
+  // inside its seekRange. CAF PlayerManager.seek is NOT used for catch-up:
+  // its live path drops any seek < 1 s from getCurrentTimeSec() ("ignore
+  // seek which tries to jump to too close time") and any seek while a previous
+  // one is unfinished. playerManager.seek only if there is no element.
+  // The target was already checked to be inside buffered + seekable media
+  // with a margin behind the edge (CombinedCatchUp.step); no clamping here.
+  function seekCombined(t, src) {
+    t = Math.max(0, t);
+    nlOwnSeek = src || "lock";
+    var out = { via: "none", rb: null, pmT: null };
+    try { if (playerManager && typeof playerManager.getCurrentTimeSec === "function") out.pmT = playerManager.getCurrentTimeSec(); } catch (e) {}
+    try {
+      var v = combinedEl();
+      if (v) {
+        v.currentTime = t;
+        nlOwnSeek = null;
+        out.via = "el"; out.rb = v.currentTime;
+        return out;
+      }
+    } catch (e) { out.err = String(e).slice(0, 30); }
+    nlOwnSeek = null;
+    try {
+      if (playerManager && typeof playerManager.seek === "function") { nlPush({ e: "pmseek", to: t, src: src || "lock" }); playerManager.seek(t); out.via = "pm"; }
+    } catch (e) {}
+    return out;
+  }
+
+  // Shaka owns the element's rate (PlayRateController). trickPlay(rate, false)
+  // / cancelTrickPlay() is the exported API its own liveSync uses; without
+  // Shaka fall back to the element. Only touch it when the wanted rate changes.
+  var lastAppliedRate = 1;
+  var combinedPresDelaySec = null;
+  // True when Shaka put the rate back to 1 since our last trickPlay(>1):
+  // its timeupdate listener cancels at floor(currentTime) >= floor(seekRange.end).
+  function shakaCancelledSinceLastTick() {
+    if (!(lastAppliedRate > 1.001)) return false;
+    try {
+      var sh = shakaPlayer();
+      if (sh && typeof sh.getPlaybackRate === "function") return Math.abs(sh.getPlaybackRate() - 1) < 0.001;
+    } catch (e) {}
+    return false;
+  }
+
+  // Segment arrivals, from Shaka's networking engine (RequestType.SEGMENT = 1).
+  var segFilterOn = null, lastSegAtMs = null, segCount = 0;
+  // pp28clock6: playlist (0) / segment (1) requests sent and not yet answered.
+  var reqOpen = {}, lastReqAtMs = null, reqLost = 0;
+  function reqKey(u) { return String(u || "").replace(/^.*\//, "").slice(0, 40); }
+  function watchSegments() {
+    var sh = shakaPlayer();
+    if (!sh || segFilterOn === sh) return;
+    try {
+      var ne = typeof sh.getNetworkingEngine === "function" ? sh.getNetworkingEngine() : null;
+      if (ne && typeof ne.registerResponseFilter === "function") {
+        ne.registerResponseFilter(function (type, response) {
+          if (type === 1) { segCount++; lastSegAtMs = Date.now(); }
+          if (type === 0 || type === 1) {
+            try { delete reqOpen[reqKey(response && (response.originalUri || response.uri))]; } catch (e) {}
+            try { nlResponse(type, response); } catch (e) {}
+          }
+        });
+        if (typeof ne.registerRequestFilter === "function") {
+          ne.registerRequestFilter(function (type, request) {
+            if (type !== 0 && type !== 1) return;
+            var now = Date.now();
+            lastReqAtMs = now;
+            try { reqOpen[reqKey(request && request.uris && request.uris[0])] = now; } catch (e) {}
+            try { nlRequest(type, request); } catch (e) {}
+          });
+        }
+        try { nlWatchShaka(sh, ne); } catch (e) {}
+        segFilterOn = sh;
+      }
+    } catch (e) {}
+  }
+
+  function requestDiag() {
+    var now = Date.now(), n = 0, oldest = null;
+    for (var k in reqOpen) {
+      if (!Object.prototype.hasOwnProperty.call(reqOpen, k)) continue;
+      var age = (now - reqOpen[k]) / 1000;
+      if (age > 60) { delete reqOpen[k]; reqLost++; continue; }
+      n++;
+      if (oldest == null || age > oldest) oldest = age;
+    }
+    return { reqAgeSec: lastReqAtMs == null ? null : (now - lastReqAtMs) / 1000, open: n, oldestSec: oldest, lost: reqLost };
+  }
+
+  /* pp28clock7: diagnostics only. Nothing here changes playback: it reads
+   * Shaka/CAF/element state and batches records to the Mac once a second
+   * (type "netlog"). u = house-clock (Mac UTC) ms, so the Mac can line each
+   * record up with its own HTTP connection log.
+   *  q  request start (filter ran; Shaka is about to send)   c  completed
+   *  r  Shaka NetworkingEngine 'retry' (code 7003 = TIMEOUT abort by Shaka's
+   *     connectionTimeout/stallTimeout timers; 1001/1002 = HTTP/network error)
+   *  ev Shaka player event (gapjumped, stalldetected, buffering, manifestupdated, error)
+   *  el media element event (seeking, seeked, waiting, stalled)
+   *  set currentTime write: src (our code, or "ext" + stack = Shaka/CAF)
+   *  j  play-head jump seen by the 1 s tick, with buffered/seekable/PDT
+   *  rp retryParameters on the first request of each type; cfg effective config */
+  var NL_MAX = 240;
+  var nl = [], nlDropped = 0, nlSeq = 0, nlReq = {}, nlRpSeen = {}, nlCfgFor = null, nlShFor = null, nlElFor = null;
+  var nlOwnSeek = null, nlLastTick = null, nlLastTU = null;
+  function nlNow() {
+    try { var c = window.PartySyncHouseClock; if (c && c.ready && c.ready()) return Math.round(c.unixNow() * 1000); } catch (e) {}
+    return null;
+  }
+  function nlPush(rec) {
+    rec.u = nlNow(); rec.dn = Date.now();
+    if (nl.length >= NL_MAX) { nlDropped++; return; }
+    nl.push(rec);
+  }
+  function nlHead() { try { var v = combinedEl(); return v ? Math.round(v.currentTime * 1000) / 1000 : null; } catch (e) { return null; } }
+  function nlRp(rp) {
+    if (!rp) return null;
+    var o = {};
+    ["maxAttempts", "baseDelay", "backoffFactor", "fuzzFactor", "timeout", "stallTimeout", "connectionTimeout"].forEach(function (k) { if (rp[k] !== undefined) o[k] = rp[k]; });
+    return o;
+  }
+  function nlRequest(type, request) {
+    var uri = request && request.uris && request.uris[0];
+    var k = reqKey(uri), id = ++nlSeq;
+    if (nlReq[k]) nlPush({ e: "dup", k: k, id: nlReq[k].id, age: Date.now() - nlReq[k].t });
+    nlReq[k] = { id: id, t: Date.now(), ty: type };
+    nlPush({ e: "q", id: id, ty: type, k: k });
+    if (!nlRpSeen[type]) { nlRpSeen[type] = true; nlPush({ e: "rp", ty: type, rp: nlRp(request && request.retryParameters) }); }
+  }
+  function nlResponse(type, response) {
+    var k = reqKey(response && (response.originalUri || response.uri));
+    var o = nlReq[k]; delete nlReq[k];
+    var rq = response && response.originalRequest;
+    var b = null; try { b = response.data ? response.data.byteLength : null; } catch (e) {}
+    nlPush({ e: "c", id: o ? o.id : null, ty: type, k: k, age: o ? Date.now() - o.t : null,
+      ms: response && response.timeMs, ttfb: rq && rq.timeToFirstByte, b: b, st: response && response.status });
+  }
+  function nlStack() {
+    var st = ""; try { st = String(new Error().stack || ""); } catch (e) {}
+    var lines = st.split("\n").slice(3, 9).map(function (l) {
+      var m = l.match(/at (\S+)?.*?([\w\-.]+\.js)[^:]*:(\d+):(\d+)/);
+      return m ? ((m[1] && m[1] !== "Object.set" ? m[1] + "@" : "") + m[2] + ":" + m[3] + ":" + m[4]) : l.trim().slice(0, 40);
+    });
+    return lines.join(" < ").slice(0, 360);
+  }
+  function nlWatchEl(v) {
+    if (!v || nlElFor === v) return;
+    nlElFor = v;
+    try {
+      var p = v, desc = null;
+      while (p && !(desc = Object.getOwnPropertyDescriptor(p, "currentTime"))) p = Object.getPrototypeOf(p);
+      if (desc && desc.get && desc.set) {
+        Object.defineProperty(v, "currentTime", {
+          configurable: true, enumerable: true,
+          get: function () { return desc.get.call(this); },
+          set: function (t) {
+            var from = null; try { from = desc.get.call(this); } catch (e) {}
+            try {
+              var rec = { e: "set", from: from, to: t, src: nlOwnSeek || "ext" };
+              if (!nlOwnSeek) rec.stk = nlStack();
+              nlPush(rec);
+            } catch (e) {}
+            desc.set.call(this, t);
+          }
+        });
+      }
+    } catch (e) {}
+    if (typeof v.addEventListener === "function") {
+      ["seeking", "seeked", "waiting", "stalled", "emptied", "abort"].forEach(function (name) {
+        try { v.addEventListener(name, function () { nlPush({ e: "el", n: name, h: nlHead(), last: nlLastTU }); }); } catch (e) {}
+      });
+      try { v.addEventListener("timeupdate", function () { try { nlLastTU = Math.round(desc0(v) * 1000) / 1000; } catch (e) {} }); } catch (e) {}
+    }
+  }
+  function desc0(v) { return v.currentTime; }
+  function nlWatchShaka(sh, ne) {
+    if (!sh || nlShFor === sh) return;
+    nlShFor = sh;
+    if (ne && typeof ne.addEventListener === "function") {
+      try {
+        ne.addEventListener("retry", function (ev) {
+          var er = ev && ev.error, uri = er && er.data && er.data[0];
+          var k = reqKey(uri), o = nlReq[k];
+          nlPush({ e: "r", k: k, id: o ? o.id : null, age: o ? Date.now() - o.t : null,
+            code: er && er.code, cat: er && er.category, http: er && er.data && typeof er.data[1] === "number" ? er.data[1] : null });
+        });
+      } catch (e) {}
+    }
+    if (typeof sh.addEventListener === "function") {
+      ["gapjumped", "stalldetected", "buffering", "manifestupdated", "error"].forEach(function (name) {
+        try {
+          sh.addEventListener(name, function (ev) {
+            var rec = { e: "ev", n: name, h: nlHead() };
+            if (name === "buffering") rec.on = !!(ev && ev.buffering);
+            if (name === "error") { var d = ev && ev.detail; rec.code = d && d.code; rec.sev = d && d.severity; }
+            if (name === "manifestupdated" || name === "gapjumped" || name === "stalldetected") {
+              try { var r = sh.seekRange(); rec.sk = r.start.toFixed(2) + "-" + r.end.toFixed(2); } catch (e) {}
+              try { rec.buf = rangesStr(combinedBufferedRanges(combinedEl())); } catch (e) {}
+            }
+            nlPush(rec);
+          });
+        } catch (e) {}
+      });
+    }
+  }
+  function nlConfig(sh) {
+    if (!sh || nlCfgFor === sh) return;
+    nlCfgFor = sh;
+    try {
+      var cf = sh.getConfiguration && sh.getConfiguration();
+      if (cf) nlPush({ e: "cfg", s: nlRp(cf.streaming && cf.streaming.retryParameters), m: nlRp(cf.manifest && cf.manifest.retryParameters),
+        stall: cf.streaming && cf.streaming.stallEnabled, stallThr: cf.streaming && cf.streaming.stallThreshold,
+        gap: cf.streaming && cf.streaming.gapDetectionThreshold, jump: cf.streaming && cf.streaming.gapJumpTimerTime });
+    } catch (e) {}
+  }
+  function nlTick(head, ranges, seekable, frameUnix, state) {
+    var wall = Date.now();
+    try { nlWatchEl(combinedEl()); } catch (e) {}
+    try { nlConfig(shakaPlayer()); } catch (e) {}
+    if (nlLastTick && isFinite(head) && isFinite(nlLastTick.head)) {
+      var dh = head - nlLastTick.head, dw = (wall - nlLastTick.wall) / 1000;
+      if (dh < -0.25 || dh > dw * 1.1 + 1.0) {
+        nlPush({ e: "j", from: nlLastTick.head, to: head, dw: Math.round(dw * 1000) / 1000,
+          fu0: nlLastTick.fu, fu: frameUnix, buf0: nlLastTick.buf, buf: rangesStr(ranges),
+          sk0: nlLastTick.sk, sk: seekable ? seekable.start.toFixed(2) + "-" + seekable.end.toFixed(2) : "-", st: state });
+      }
+    }
+    nlLastTick = { head: head, wall: wall, fu: frameUnix, buf: rangesStr(ranges),
+      sk: seekable ? seekable.start.toFixed(2) + "-" + seekable.end.toFixed(2) : "-" };
+  }
+  function nlFlush() {
+    if (!combinedHlsMedia && !nl.length) return;
+    var open = [], now = Date.now();
+    for (var k in nlReq) {
+      if (!Object.prototype.hasOwnProperty.call(nlReq, k)) continue;
+      var age = now - nlReq[k].t;
+      if (age > 60000) { delete nlReq[k]; continue; }
+      if (age >= 1500) open.push([k, nlReq[k].id, age]);
+    }
+    if (!nl.length && !open.length) return;
+    var recs = nl; nl = [];
+    tellMac({ type: "netlog", dev: deviceName, u: nlNow(), dn: now, recs: recs, open: open, dropped: nlDropped });
+  }
+
+  function elementDiag(v) {
+    var d = {};
+    try {
+      if (v) {
+        d.paused = !!v.paused; d.ended = !!v.ended; d.seeking = !!v.seeking;
+        d.readyState = v.readyState; d.networkState = v.networkState;
+        if (v.error) { d.errCode = v.error.code; d.errMsg = String(v.error.message || "").slice(0, 60); }
+      }
+    } catch (e) {}
+    try {
+      var sh = shakaPlayer();
+      if (sh) {
+        if (typeof sh.isBuffering === "function") d.shBuffering = !!sh.isBuffering();
+        if (typeof sh.getStats === "function") {
+          var st = sh.getStats() || {};
+          d.stalls = st.stallsDetected; d.gaps = st.gapsJumped; d.bufTime = st.bufferingTime;
+          d.decoded = st.decodedFrames; d.droppedSh = st.droppedFrames; d.playTime = st.playTime;
+        }
+      }
+    } catch (e) {}
+    d.segs = segCount;
+    d.segAgeSec = lastSegAtMs == null ? null : (Date.now() - lastSegAtMs) / 1000;
+    d.rq = requestDiag();
+    return d;
+  }
+
+  function playCombined(v) {
+    var how = [];
+    try { if (playerManager && typeof playerManager.play === "function") { playerManager.play(); how.push("pm"); } } catch (e) {}
+    try {
+      if (v && v.paused && typeof v.play === "function") {
+        var pr = v.play(); how.push("el");
+        if (pr && typeof pr.catch === "function") pr.catch(function () {});
+      }
+    } catch (e) {}
+    return how.join("+") || "none";
+  }
+
+  function applyCatchUpRate(v, rate) {
+    if (typeof rate !== "number" || !isFinite(rate) || rate <= 0) return;
+    var sh = shakaPlayer();
+    var current = lastAppliedRate;
+    try { if (sh && typeof sh.getPlaybackRate === "function") current = sh.getPlaybackRate(); else if (v) current = v.playbackRate; } catch (e) {}
+    if (Math.abs(current - rate) < 0.001 && Math.abs(lastAppliedRate - rate) < 0.001) return;
+    try {
+      if (sh && typeof sh.trickPlay === "function" && typeof sh.cancelTrickPlay === "function") {
+        if (Math.abs(rate - 1) < 0.001) sh.cancelTrickPlay();
+        else sh.trickPlay(rate, false);
+      } else if (v) {
+        v.playbackRate = rate;
+      }
+      lastAppliedRate = rate;
+    } catch (e) {}
+  }
+
+  var lockState = null;
+  function rangesStr(rs) {
+    if (!rs || !rs.length) return "-";
+    return rs.slice(0, 3).map(function (r) { return r.start.toFixed(2) + "-" + r.end.toFixed(2); }).join(",");
+  }
+  function currentRebufferingGoal() {
+    var delay = (houseLeadSecCfg > 0 ? houseLeadSecCfg : 3.5) + (acousticOffsetSec > 0 ? acousticOffsetSec : 0);
+    return Math.max(2.0, delay - 1.5);
+  }
+
+  function catchUpCombined() {
+    if (!combinedHlsMedia) return;
+    applyCombinedPlayer();
+    var v = combinedEl();
+    var head = (v && isFinite(v.currentTime)) ? v.currentTime : playheadSec();
+    if (!lockState) lockState = window.CombinedCatchUp.newState();
+    var c = window.PartySyncHouseClock;
+    var hu = (c && c.ready && c.ready()) ? c.unixNow() : null;
+    var ranges = combinedBufferedRanges(v);
+    var sh = shakaPlayer();
+    // Steer Shaka's playable end from the world-clock target before deciding.
+    var fu0 = combinedFrameUnix(v);
+    var tMedia = (hu != null && fu0 != null && isFinite(head) && houseLeadSecCfg > 0) ?
+      head - (fu0 - window.CombinedCatchUp.targetUnix(hu, houseLeadSecCfg, acousticOffsetSec)) : null;
+    var steer = steerPlayableEnd(sh, tMedia, ranges);
+    var views = combinedSeekableViews();
+    var seekable = combinedSeekableRange(views);
+    var state = cafPlayerState();
+    watchSegments();
+    var cancelSeen = shakaCancelledSinceLastTick();
+    var ed = elementDiag(v);
+    var d = window.CombinedCatchUp.step(lockState, {
+      wallMs: (window.performance && performance.now) ? performance.now() : Date.now(),
+      playheadSec: head,
+      frameUnix: combinedFrameUnix(v),
+      utcNow: hu,
+      houseLeadSec: houseLeadSecCfg,
+      deviceDelaySec: acousticOffsetSec,
+      buffered: ranges,
+      seekable: seekable,
+      playerState: state,
+      rebufferingGoalSec: currentRebufferingGoal(),
+      paused: ed.paused,
+      cancelSeen: cancelSeen,
+      shakaSeekEnd: views.shaka ? views.shaka.end : undefined,
+      shakaBuffering: ed.shBuffering,
+      bufferingTimeSec: ed.bufTime
+    });
+    if (d.action === "starting" && !v) d.action = "no-element";
+    applyCatchUpRate(v, d.rate);
+    if (d.play) d.playHow = playCombined(v);
+    if (typeof d.seek === "number" && isFinite(d.seek)) {
+      try { d.seekOut = seekCombined(d.seek); } catch (e) {}
+    }
+    d.cancelSeen = cancelSeen;
+    d.el = ed;
+    d.views = views;
+    d.bind = bindingOf(views);
+    d.steer = steer;
+    try { var cf = sh && sh.getConfiguration && sh.getConfiguration(); d.cfgDelay = cf && cf.manifest ? cf.manifest.defaultPresentationDelay : null; } catch (e) {}
+    d.head = head;
+    d.bufStr = rangesStr(ranges);
+    d.skStr = seekable ? (seekable.start.toFixed(2) + "-" + seekable.end.toFixed(2)) : "-";
+    d.state = state;
+    d.nrec = netRecoverStatus();
+    try { d.sameEl = (sh && typeof sh.getMediaElement === "function") ? (sh.getMediaElement() === v) : null; } catch (e) {}
+    try { nlTick(head, ranges, seekable, fu0, state); } catch (e) {}
+    reportCombinedSync(d.error, d.action, d);
+  }
+
+  // Playable buffer only. Shaka's getBufferedInfo().total is what the media
+  // element can actually play (audio AND video); a union of the per-type
+  // lists could claim media that has only one track. Element ranges otherwise.
+  function combinedBufferedRanges(v) {
+    var ranges = [];
+    function push(start, end) {
+      if (isFinite(start) && isFinite(end) && end > start) ranges.push({ start: start, end: end });
+    }
+    try {
+      var sh = shakaPlayer();
+      if (sh && typeof sh.getBufferedInfo === "function") {
+        var info = sh.getBufferedInfo();
+        var total = (info && info.total) || [];
+        for (var j = 0; j < total.length; j++) if (total[j]) push(total[j].start, total[j].end);
+      }
+    } catch (e2) {}
+    if (ranges.length) return ranges;
+    try {
+      if (v && v.buffered) {
+        for (var i = 0; i < v.buffered.length; i++) push(v.buffered.start(i), v.buffered.end(i));
+      }
+    } catch (e) {}
+    return ranges;
+  }
+
+  function reportCombinedFallback(reason) {
+    if (!combinedHlsMedia || combinedFallbackSent) return;
+    combinedFallbackSent = true;
+    tellMac({ type: "combinedFallback", reason: String(reason || "hls error") });
+  }
+
+  /* pp28clock6: recover a network-class error inside the live window instead
+   * of dropping this screen to WAV for the rest of the party. Recovered = new
+   * media buffered (end grew ≥ 0.5 s) while CAF still holds the stream. If CAF
+   * went IDLE on its own, the Mac's existing LOAD_FAILED path owns it. */
+  var NET_RECOVER_WINDOW_MS = 10000, NET_RECOVER_EVERY_MS = 3000, NET_RECOVER_MAX_PER_MIN = 3;
+  var netRec = null, netRecHist = [], netRecLast = null;
+  function bufEndNow(v) {
+    var r = combinedBufferedRanges(v);
+    return r.length ? r[r.length - 1].end : null;
+  }
+  function netRecoverStatus() {
+    var now = Date.now();
+    if (netRec) return "on:" + netRec.code + ":a" + netRec.attempts + ":" + ((now - netRec.since) / 1000).toFixed(1) + "s" + (netRec.how ? ":" + netRec.how : "");
+    if (netRecLast && now - netRecLast.at < 30000) return netRecLast.result + ":" + netRecLast.code + ":a" + netRecLast.attempts + ":" + netRecLast.sec.toFixed(1) + "s";
+    return null;
+  }
+  function startNetRecover(code, reason) {
+    var now = Date.now();
+    if (netRec) { netRec.errors++; return; }
+    netRecHist = netRecHist.filter(function (t) { return now - t < 60000; });
+    if (netRecHist.length >= NET_RECOVER_MAX_PER_MIN) {
+      netRecLast = { at: now, result: "limit", code: code, attempts: 0, sec: 0 };
+      reportCombinedFallback(String(reason) + " (" + NET_RECOVER_MAX_PER_MIN + " recover windows in 60 s)");
+      return;
+    }
+    netRecHist.push(now);
+    var v = combinedEl();
+    netRec = { since: now, code: code, reason: String(reason), attempts: 0, lastTry: -1e15, bufEnd0: bufEndNow(v), errors: 1, how: "" };
+  }
+  function netRecoverAttempt(v) {
+    var how = [];
+    var head = (v && isFinite(v.currentTime)) ? v.currentTime : null;
+    try {
+      var views = combinedSeekableViews();
+      var sk = views.shaka || combinedSeekableRange(views);
+      if (head != null && sk && isFinite(sk.start) && isFinite(sk.end) && sk.end > sk.start) {
+        var c = window.PartySyncHouseClock;
+        var hu = (c && c.ready && c.ready()) ? c.unixNow() : null;
+        var fu = combinedFrameUnix(v);
+        var t = (hu != null && fu != null && houseLeadSecCfg > 0) ?
+          head - (fu - window.CombinedCatchUp.targetUnix(hu, houseLeadSecCfg, acousticOffsetSec)) : head;
+        var lo = sk.start + 1.0, hi = sk.end - window.CombinedCatchUp.EDGE_MARGIN_SEC;
+        if (hi >= lo) {
+          t = Math.min(Math.max(t, lo), hi);
+          if (Math.abs(t - head) >= 0.1) { seekCombined(t, "nrec"); how.push("seek"); }
+        }
+      }
+    } catch (e) { how.push("seekErr"); }
+    try {
+      var sh = shakaPlayer();
+      if (sh && typeof sh.retryStreaming === "function") { sh.retryStreaming(0.1); how.push("retry"); }
+    } catch (e) { how.push("retryErr"); }
+    try { playCombined(v); how.push("play"); } catch (e) {}
+    return how.join("+");
+  }
+  function netRecoverTick() {
+    if (!netRec) return;
+    if (!combinedHlsMedia) { netRec = null; return; }
+    var now = Date.now(), v = combinedEl();
+    var state = cafPlayerState();
+    var be = bufEndNow(v);
+    var sec = (now - netRec.since) / 1000;
+    if (state !== "idle" && be != null && netRec.bufEnd0 != null && be >= netRec.bufEnd0 + 0.5) {
+      netRecLast = { at: now, result: "ok", code: netRec.code, attempts: netRec.attempts, sec: sec };
+      netRec = null;
+      return;
+    }
+    if (state === "idle") {
+      // CAF unloaded the stream itself: the Mac's LOAD_FAILED path re-LOADs or steps down.
+      netRecLast = { at: now, result: "idle", code: netRec.code, attempts: netRec.attempts, sec: sec };
+      netRec = null;
+      return;
+    }
+    if (now - netRec.since >= NET_RECOVER_WINDOW_MS) {
+      var r = netRec;
+      netRec = null;
+      netRecLast = { at: now, result: "fail", code: r.code, attempts: r.attempts, sec: sec };
+      reportCombinedFallback(r.reason + " (no new media in " + (NET_RECOVER_WINDOW_MS / 1000) + " s, " + r.attempts + " recover tries)");
+      return;
+    }
+    if (now - netRec.lastTry < NET_RECOVER_EVERY_MS) return;
+    netRec.lastTry = now;
+    netRec.attempts++;
+    netRec.how = netRecoverAttempt(v);
+  }
+
+  setInterval(function () { if (combinedHlsMedia) { netRecoverTick(); catchUpCombined(); } }, 1000);
+  setInterval(function () { try { nlFlush(); } catch (e) {} }, 1000);
+
+  try {
+    playerManager.addEventListener(
+      cast.framework.events.EventType.ERROR,
+      function (ev) {
+        if (!combinedHlsMedia) return;
+        var d = ev && ev.detailedErrorCode != null ? ev.detailedErrorCode : "";
+        var r = (ev && ev.error && (ev.error.message || ev.error.reason)) || d || "player error";
+        var code = Number(d);
+        if (d !== "" && isFinite(code) && code >= 300 && code < 400) { startNetRecover(code, r); return; }
+        reportCombinedFallback(r);
+      }
+    );
+  } catch (e) {}
+
+  // pp13: the party WAV must never be paused, sought, stopped or skipped by anything on the device (touch
+  // controls, a stray sender, a voice command). The Mac's WAV path only sends LOAD / PLAY / GET_STATUS.
+  // Video (VideoParty) still gets PAUSE/SEEK from the Mac, so this only applies while the WAV plays.
+  function partyWavPlaying() {
+    try {
+      const mi = playerManager.getMediaInformation();
+      return !!(mi && String(mi.contentType || "").toLowerCase() === "audio/wav");
+    } catch (e) { return false; }
+  }
+
+  function tellMac(body) {
+    const senders = (context.getSenders && context.getSenders()) || [];
+    const id = lastSenderId || (senders[0] && (senders[0].id || senders[0].senderId));
+    if (!id) return;
+    try { context.sendCustomMessage(NAMESPACE, id, Object.assign({ version: VERSION }, body)); } catch (e) {}
+  }
+
+  function refusal() {
+    try {
+      const m = cast.framework.messages;
+      const err = new m.ErrorData(m.ErrorType.INVALID_REQUEST);
+      if (m.ErrorReason && m.ErrorReason.NOT_SUPPORTED) err.reason = m.ErrorReason.NOT_SUPPORTED;
+      return err;
+    } catch (e) { return null; }
+  }
+
+  // pp13c: only types CAF's PlayerManager accepts. QUEUE_NEXT / QUEUE_PREV / QUEUE_SHUFFLE are in the
+  // MessageType enum but setMessageInterceptor throws "Unknown message type" for them, which aborted this
+  // script before context.start() → CAST_INIT_TIMEOUT on every device (pp13b, Nov 29 14:49). A failed
+  // guard must never stop the receiver from starting, so each one is isolated.
+  const GUARDED = ["PAUSE", "SEEK", "STOP", "SKIP_AD", "QUEUE_UPDATE", "QUEUE_INSERT", "QUEUE_REMOVE", "QUEUE_REORDER", "SET_PLAYBACK_RATE"];
+  GUARDED.forEach(function (name) {
+    const type = cast.framework.messages.MessageType[name];
+    if (!type) return;
+    try {
+      playerManager.setMessageInterceptor(type, function (req) {
+        if (!partyWavPlaying()) return req;
+        tellMac({ type: "guard", what: "refused " + name, sender: String((req && req.senderId) || "") });
+        return refusal();
+      });
+    } catch (e) {}
+  });
+
+  // Belt and braces: if the player still ends up PAUSED on the party WAV (a path that skips the message
+  // pipeline), resume it at once. Buffering is a different state and is left to the framework.
+  let resumedAt = 0;
+  setInterval(function () {
+    try {
+      if (!partyWavPlaying()) return;
+      const st = playerManager.getPlayerState && playerManager.getPlayerState();
+      if (st !== "PAUSED") return;
+      const now = Date.now();
+      if (now - resumedAt < 2000) return;
+      resumedAt = now;
+      playerManager.play();
+      tellMac({ type: "guard", what: "resumed a pause the Mac did not ask for" });
+    } catch (e) {}
+  }, 250);
+
+  context.addCustomMessageListener(NAMESPACE, onMessage);
+
+  function audioCaps() {
+    const caps = {
+      hasOutputLatency: false,
+      hasOutputTimestamp: false,
+      outputLatency: null,
+      contextTime: null,
+      performanceTime: null,
+    };
+    try {
+      if (!audioCtx) {
+        const AC = window.AudioContext || window.webkitAudioContext;
+        if (AC) audioCtx = new AC();
+      }
+      if (audioCtx) {
+        if (typeof audioCtx.outputLatency === "number" && isFinite(audioCtx.outputLatency) && audioCtx.outputLatency >= 0) {
+          caps.hasOutputLatency = true;
+          caps.outputLatency = audioCtx.outputLatency;
+        }
+        if (typeof audioCtx.getOutputTimestamp === "function") {
+          caps.hasOutputTimestamp = true;
+          const ts = audioCtx.getOutputTimestamp();
+          if (ts) {
+            if (isFinite(ts.contextTime)) caps.contextTime = ts.contextTime;
+            if (isFinite(ts.performanceTime)) caps.performanceTime = ts.performanceTime;
+          }
+        }
+      }
+    } catch (e) {}
+    return caps;
+  }
+
+  function playoutSnapshot() {
+    const head = playheadSec();
+    const caps = audioCaps();
+    const latency = caps.hasOutputLatency ? caps.outputLatency : 0;
+    const audibleStreamSec = Math.max(0, head - latency);
+    const ntpReady = ntpOffset != null;
+    const snap = {
+      type: "playout",
+      version: VERSION,
+      streamId: streamId,
+      playhead: head,
+      outputLatency: caps.outputLatency,
+      contextTime: caps.contextTime,
+      performanceTime: caps.performanceTime,
+      audibleStreamSec: audibleStreamSec,
+      audibleUnix: ntpReady ? (nowUnix() - ntpOffset) : null,
+      hasOutputLatency: caps.hasOutputLatency,
+      hasOutputTimestamp: caps.hasOutputTimestamp,
+      hasMediaCurrentTime: isFinite(head) && head > 0,
+      ntpReady: ntpReady,
+      deviceName: deviceName,
+    };
+    return snap;
+  }
+
+  setInterval(function () {
+    const senders = (context.getSenders && context.getSenders()) || [];
+    const id = lastSenderId || (senders[0] && (senders[0].id || senders[0].senderId));
+    if (!id) return;
+    try { context.sendCustomMessage(NAMESPACE, id, playoutSnapshot()); } catch (e) {}
+  }, PLAYOUT_MS);
+
+  const options = new cast.framework.CastReceiverOptions();
+  options.playbackConfig = playbackConfig;
+  options.customNamespaces = {};
+  options.customNamespaces[NAMESPACE] = cast.framework.system.MessageType.JSON;
+  options.maxInactivity = 3600;
+  options.disableIdleTimeout = true;
+  if (!window.PartySyncCastStarted) {
+    window.PartySyncCastStarted = true;
+    context.start(options);
+  }
+
+  // The loader already called context.start(). Boot+config often arrive
+  // before this file is injected, so announce ourselves until config lands.
+  function announceReady() {
+    try {
+      var senders = (context.getSenders && context.getSenders()) || [];
+      if (!lastSenderId && senders[0]) lastSenderId = senders[0].id || senders[0].senderId;
+    } catch (e) {}
+    tellMac({ type: "receiverReady", version: VERSION });
+  }
+  announceReady();
+  var readyIv = setInterval(function () {
+    if (window.PartySyncCombinedConfigured) { clearInterval(readyIv); return; }
+    announceReady();
+  }, 1000);
+})();
+
