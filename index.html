@@ -57,9 +57,23 @@
   options.customNamespaces[NS] = cast.framework.system.MessageType.JSON;
   options.maxInactivity = 3600;
   options.disableIdleTimeout = true;
+  /* pp29: Shaka version. CAF loads Shaka once, inside context.start, so the
+   * Mac's choice (boot {shaka}) is remembered here and used from the NEXT
+   * launch. No/unknown value = CAF's own default. */
+  var SHAKA_OK = /^(5\.3\.6|5\.3\.5|5\.3\.2)$/;
+  try {
+    var sv = window.localStorage && localStorage.getItem("psShaka");
+    if (sv && SHAKA_OK.test(sv)) { options.shakaVersion = sv; window.PartySyncShakaAsked = sv; }
+  } catch (e) {}
   context.addCustomMessageListener(NS, function (e) {
     var m = e && e.data;
     if (!m) return;
+    if (m.type === "boot") {
+      try {
+        if (typeof m.shaka === "string" && SHAKA_OK.test(m.shaka)) localStorage.setItem("psShaka", m.shaka);
+        else localStorage.removeItem("psShaka");
+      } catch (e2) {}
+    }
     var v = m.receiverVersion || (m.type === "boot" && m.version);
     if (v) loadVer(v);
   });
